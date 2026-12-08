@@ -9,6 +9,7 @@ way for both classes, in this order::
       -> reverb          convolve with a room impulse response (RIR) from the reverb bank
       -> background      add a recorded noise excerpt from the background bank at a random SNR
       -> coloured_noise  add synthetic 1/f^exponent noise at a random SNR
+    clip_outliers, normalize_wave (preprocessing of every split, off by default)
     log-mel + input normalisation (iml.data.LogMelSpectrogram)
       -> spec            SpecAugment: frequency and time masks
 
@@ -64,6 +65,9 @@ __all__ = [
     "add_coloured_noise",
     "add_reverb",
     "spec_augment",
+    # preprocessing
+    "clip_outliers",
+    "normalize_wave",
     # banks
     "AudioBank",
     "Augmenter",
@@ -174,6 +178,39 @@ def spec_augment(
         start = _randint(0, n_frames - w, generator)
         out[..., start : start + w] = fill
     return out
+
+
+# =================================================================================================
+# preprocessing: deterministic, not augmentation. ``iml.data.LogMelSpectrogram`` applies these
+# to every waveform it gets (all splits and the app), after the waveform augmentations
+# =================================================================================================
+
+
+def clip_outliers(wave: torch.Tensor, n_std: float) -> torch.Tensor:
+    """Clamp the samples of each ``(..., L)`` clip to its mean +- ``n_std`` standard deviations.
+
+    Speech is heavy-tailed: on our clips 4 std clamps about 0.5 % of the samples (ordinary vowel
+    peaks too), 6 std about 0.02 % (clicks and overloads only). ``n_std <= 0`` = unchanged.
+    """
+    if n_std <= 0:
+        return wave
+    mean = wave.mean(dim=-1, keepdim=True)
+    limit = n_std * wave.std(dim=-1, keepdim=True)
+    return wave.clamp(mean - limit, mean + limit)
+
+
+def normalize_wave(wave: torch.Tensor, mode: str) -> torch.Tensor:
+    """Level normalisation of each ``(..., L)`` clip. ``peak``: max |x| = 1. ``rms``: RMS = 0.1
+    (-20 dBFS; samples may exceed 1). ``none``: unchanged. A silent clip stays silent."""
+    if mode == "none":
+        return wave
+    if mode == "peak":
+        level, target = wave.abs().amax(dim=-1, keepdim=True), 1.0
+    elif mode == "rms":
+        level, target = wave.pow(2).mean(dim=-1, keepdim=True).sqrt(), 0.1
+    else:
+        raise ValueError(f"normalize_wave must be none|peak|rms, got {mode!r}")
+    return wave * (target / level.clamp_min(1e-8))
 
 
 # =================================================================================================

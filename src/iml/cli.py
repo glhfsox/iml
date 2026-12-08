@@ -46,12 +46,15 @@ only), but training does not: FAR/FRR/EER and the decision threshold need both c
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import json
 import os
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 import pandas as pd
@@ -60,7 +63,7 @@ from torch.utils.data import DataLoader
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from iml.config import ExperimentConfig  # noqa: E402
+from iml.config import PHASE2_OVERRIDES, ExperimentConfig  # noqa: E402
 from iml.data import (  # noqa: E402
     CLIP_SAMPLES,
     SPLITS,
@@ -71,7 +74,16 @@ from iml.data import (  # noqa: E402
     validate_dataset,
 )
 from iml.export import check_onnx, export_onnx, export_pretrained, export_verified
-from iml.runs import RUNS_ROOT, RunRecord, find_runs, load_json, run_dir, save_json  # noqa: E402
+from iml.runs import (  # noqa: E402
+    RUNS_ROOT,
+    RunRecord,
+    find_runs,
+    load_json,
+    load_run,
+    run_dir,
+    save_json,
+)
+from iml.tracking import Tracker  # noqa: E402
 from iml.train import fit, get_device  # noqa: E402
 
 __all__ = [
@@ -89,6 +101,9 @@ __all__ = [
     "data_fingerprint",
     "check_run_data",
     "record_run_data",
+    # training many configs (notebooks and iml-sweep)
+    "run_configs",
+    "two_phase",
     # iml-train / iml-sweep / iml-compare helpers
     "train_parse_args",
     "expand_grid",
@@ -157,7 +172,17 @@ def load_splits(cfg: ExperimentConfig, data_dir: str | Path | None = None) -> di
 
 
 def data_fingerprint(data_dir: str | Path | None = None) -> dict:
-    return fingerprint(resolve_data_dir(data_dir))
+    """``fingerprint`` of the dataset, computed once per dataset version in this process."""
+    d = resolve_data_dir(data_dir).resolve()
+    stamps = tuple((d / f"{s}.csv").stat().st_mtime_ns for s in SPLITS)
+    return dict(_fingerprint(str(d), stamps))
+
+
+# shortcut: clips rewritten in place without touching the CSVs keep the old fingerprint until the
+# process (notebook kernel) restarts; hash every call again if datasets start changing that way
+@functools.lru_cache(maxsize=8)
+def _fingerprint(data_dir: str, _csv_stamps: tuple) -> dict:
+    return fingerprint(data_dir)
 
 
 def check_run_data(out: Path, fp: dict, overwrite: bool) -> None:
@@ -180,6 +205,59 @@ def check_run_data(out: Path, fp: dict, overwrite: bool) -> None:
 def record_run_data(out: Path, fp: dict) -> None:
     out.mkdir(parents=True, exist_ok=True)
     save_json(fp, out / "data.json")
+
+
+# =================================================================================================
+# training many configs: the cached loop notebooks and iml-sweep share
+# =================================================================================================
+
+
+def run_configs(
+    configs: list[ExperimentConfig],
+    data_dir: str | Path | None = None,
+    overwrite: bool = False,
+    track: bool = True,
+    runs_root: str | Path = RUNS_ROOT,
+    device=None,
+) -> list[RunRecord]:
+    """Train every config in order and return their RunRecords. A finished run trained on the
+    same dataset is loaded instead of retrained (a different dataset raises). ``track=False``
+    keeps ``fit`` from logging to MLflow.
+    """
+    fp = data_fingerprint(data_dir)
+    device = device or get_device()
+    records = []
+    for i, cfg in enumerate(configs, 1):
+        out = run_dir(cfg, runs_root)
+        check_run_data(out, fp, overwrite)
+        if (out / "metrics.json").exists() and not overwrite:
+            print(f"[{i}/{len(configs)}] cached: {out.name}")
+            records.append(load_run(out))
+            continue
+        print(f"[{i}/{len(configs)}] {out.name}")
+        tracker = None if track else Tracker(enabled=False)
+        loaders = load_splits(cfg, data_dir=data_dir)
+        rec = fit(cfg, loaders, root=runs_root, device=device, tracker=tracker, overwrite=overwrite)
+        record_run_data(out, fp)
+        records.append(rec)
+    return records
+
+
+def two_phase(
+    cfg: ExperimentConfig,
+    data_dir: str | Path | None = None,
+    phase2: dict[str, Any] | None = None,
+    **kwargs,
+) -> tuple[RunRecord, RunRecord]:
+    """Two-phase training: phase 1 = ``cfg`` (the whole network), phase 2 = only the head,
+    initialised from phase 1's ``best.pt``, with ``PHASE2_OVERRIDES`` (balanced epochs with fresh
+    negatives, lower LR) updated by ``phase2``. Both phases are cached like ``run_configs``."""
+    (p1,) = run_configs([cfg], data_dir, **kwargs)
+    src, root = p1.path.resolve(), RUNS_ROOT.parent
+    src = src.relative_to(root) if src.is_relative_to(root) else src  # same hash on every clone
+    over = {**PHASE2_OVERRIDES, **(phase2 or {}), "finetune_from": str(src)}
+    (p2,) = run_configs([replace(cfg, **over)], data_dir, **kwargs)
+    return p1, p2
 
 
 # =================================================================================================
@@ -257,19 +335,10 @@ def sweep_main(argv=None) -> None:
         if val:
             base = base.with_overrides(f"{key}={val}")
     configs = expand_grid(base, json.loads(Path(args.grid).read_text()))
-    device = get_device(args.device)
-    fp = data_fingerprint(args.data)
     print(f"{len(configs)} configurations")
-    for i, cfg in enumerate(configs, 1):
-        out = run_dir(cfg, args.runs_root)
-        check_run_data(out, fp, overwrite=args.overwrite)
-        if (out / "metrics.json").exists() and not args.overwrite:
-            print(f"[{i}/{len(configs)}] skip (done): {out.name}")
-            continue
-        print(f"[{i}/{len(configs)}] {out.name}")
-        loaders = load_splits(cfg, data_dir=args.data)
-        fit(cfg, loaders, root=args.runs_root, device=device, overwrite=args.overwrite)
-        record_run_data(out, fp)
+    run_configs(
+        configs, args.data, args.overwrite, runs_root=args.runs_root, device=get_device(args.device)
+    )
 
 
 # =================================================================================================

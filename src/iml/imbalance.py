@@ -8,7 +8,8 @@
 * two-phase fine-tuning: phase 1 is an ordinary ``fit`` on the imbalanced train split; phase 2 is
   ``fit`` with ``finetune_from=<phase-1 run folder>``: it loads that run's ``best.pt``, freezes
   everything except the classification head (``freeze_backbone``) and trains the head on a
-  perfectly balanced subset of the train split (``balanced_subset``)::
+  perfectly balanced subset of the train split (``balanced_subset``) or, with ``neg_per_pos > 0``,
+  on epochs with fresh negatives (``iml.data.BalancedEpochSampler``; ``iml.cli.two_phase``)::
 
       rec = fit(cfg, loaders)
       fit(cfg.with_overrides(f"finetune_from={rec.path}", "lr=1e-4", "epochs=5"), loaders)

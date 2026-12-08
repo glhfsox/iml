@@ -162,7 +162,8 @@ The builder writes clips and CSVs to a temporary sibling folder before moving th
 output dataset; the CLI validates the result afterward. Raw recordings must not live inside
 the output folder. Validation lives in `src/iml/contract.py`. The builder adds no background
 noise, reverberation or pitch augmentation and does not normalize waveform loudness: stored
-clips are always the clean source audio. Augmentation happens only at training time (see
+clips are always the clean source audio. Clipping and normalization happen at run time (see
+[Run-time preprocessing](#run-time-preprocessing)), augmentation only at training time (see
 [Training-time augmentation](#training-time-augmentation)).
 
 ## Using a dataset
@@ -179,14 +180,43 @@ export IML_DATA=data/training_dataset_v2                                        
   resolves to `data/training_dataset_v2/audio/file.npy` when that folder is selected. Relative
   `--data` paths resolve from the process working directory.
 - `ExperimentConfig.excerpt_sec` defaults to 3.0, matching stored clips. Training computes
-  log-mel spectrograms and configured spectrogram normalization in memory without saving
-  modified audio. `cfg.augment` adds on-the-fly augmentation to the train split only (next
-  section); it is off (`{}`) by default.
+  log-mel spectrograms and the configured preprocessing in memory without saving modified audio
+  (next section). `cfg.augment` adds on-the-fly augmentation to the train split only (the
+  section after it); it is off (`{}`) by default.
 - Each run writes the dataset fingerprint (manifests + clip bytes) to `data.json`. A finished run is
   only reused for the same dataset; for other data, or for runs from before data tracking (no
   `data.json`), `iml-train`/`iml-sweep` stop and ask for `--overwrite`.
 - In notebooks: `load_splits(cfg, data_dir=DATA)`, and `check_run_data` / `record_run_data` from
   `iml.cli` for the same guard (see `notebooks/_template`).
+
+## Run-time preprocessing
+
+Stored clips are never modified. The model input is computed per clip in memory by
+`LogMelSpectrogram` (`src/iml/data.py`), the same way for train, val and test and in the app
+(a frozen model carries its config in the ONNX metadata). The dataset fingerprint does not
+depend on these settings.
+
+| Step | Config field | Acts on | What it does | Default |
+|---|---|---|---|---|
+| 1 | `clip_outliers` | waveform | clamp the samples to the clip's mean ± that many standard deviations | `0` (off) |
+| 2 | `normalize_wave` | waveform | `peak`: max \|x\| = 1; `rms`: RMS = 0.1 (−20 dBFS, samples may exceed 1) | `none` |
+| 3 | `normalize_input` | log-mel in dB | `per_sample`: zero mean, unit std per spectrogram; `global`: (dB + 40) / 40; `none`: raw dB | `per_sample` |
+
+- On the train split the waveform augmentations run before step 1 and SpecAugment after step 3
+  (next section).
+- `clip_outliers` is not only a click filter, because speech is heavy-tailed: on our clips 6
+  clamps about 0.02 % of the samples (clicks, overloads), 4 about 0.5 % (vowel peaks too).
+- `normalize_wave` needs `normalize_input=global` or `none`. A gain shifts the log-mel by a
+  constant, which `per_sample` removes, so the config rejects that combination.
+- The statistics are taken over the 3 s excerpt. An app input shorter than that is zero-padded
+  first, so its padding counts: `clip_outliers` clamps more and `rms` amplifies more.
+- `clip_outliers` and `normalize_wave` enter the run name hash only when set, so existing run
+  names are unchanged. Code: `clip_outliers`, `normalize_wave` in `src/iml/augment.py`.
+
+```bash
+uv run iml-train --config ... --data data/training_main \
+  --set clip_outliers=6.0 --set normalize_input=global --set normalize_wave=rms
+```
 
 ## Training-time augmentation
 
@@ -195,7 +225,7 @@ contract above is unchanged, and the dataset fingerprint does not depend on it. 
 `src/iml/augment.py`; settings and defaults: `AUGMENT_DEFAULTS` in `src/iml/config.py`.
 
 **Where it applies.** `SpectrogramDataset` augments only when built with `train=True`, i.e. the
-**train split**. Val and test are always the stored clips, so checkpoint selection (val EER), the
+**train split**. Val and test are never augmented, so checkpoint selection (val EER), the
 decision threshold and the reported metrics stay comparable with non-augmented runs. Every draw
 is made the same way for both classes (`allowed` 0 and 1), so the augmentation itself can never
 become a cue for the label. Each training epoch sees a new random version of every clip.

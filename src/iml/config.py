@@ -32,7 +32,15 @@ LOSSES = ("ce", "focal", "soft_f1")  # iml.imbalance.criterion
 _BOOKKEEPING = {"member", "topic", "tags", "notes", "num_workers", "export_onnx"}
 
 # Fields added after runs existed: hashed only when changed, so older run folders keep their names.
-_HASHED_IF_SET = {"loss", "focal_gamma", "finetune_from"}
+_HASHED_IF_SET = {
+    "loss",
+    "focal_gamma",
+    "finetune_from",
+    "neg_per_pos",
+    "warmup_epochs",
+    "clip_outliers",
+    "normalize_wave",
+}
 
 # Training-time augmentation (``cfg.augment``, applied by ``iml.augment.Augmenter``). A transform
 # is on when its name is a key of ``cfg.augment``; its settings are these defaults, overridden by
@@ -131,8 +139,15 @@ class ExperimentConfig:
     hop_length: int = 160  # 10 ms at 16 kHz
     n_mels: int = 80
     normalize_input: str = "per_sample"  # none | per_sample | global
+    # waveform preprocessing before the log-mel, on every split and in the app (iml.augment)
+    clip_outliers: float = 0.0  # >0: clamp samples to mean +- this many std of the clip; 0 = off
+    # none | peak (max |x| = 1) | rms (RMS = 0.1, i.e. -20 dBFS); not with per_sample (no-op)
+    normalize_wave: str = "none"
     # training-time augmentation of the train split: {} = off; see AUGMENT_DEFAULTS / iml.augment
     augment: dict[str, Any] = field(default_factory=dict)
+
+    # --- train-split sampling (class imbalance), see iml.data.BalancedEpochSampler ---
+    neg_per_pos: float = 0.0  # >0: epoch = all positives + neg_per_pos x as many fresh negatives
 
     # --- optimisation ---
     optimizer: str = "adam"  # sgd | adam | adamw
@@ -142,10 +157,12 @@ class ExperimentConfig:
     class_weight: str = "none"  # none | balanced (inverse-frequency CE weights from the train set)
     loss: str = "ce"  # ce | focal | soft_f1 (differentiable macro-F1), see iml.imbalance
     focal_gamma: float = 2.0  # loss=focal only
-    # two-phase fine-tuning, phase 2: phase-1 run folder whose best.pt initialises the model;
-    # only the head trains, on a balanced subset of the train split (iml.imbalance)
+    # two-phase training, phase 2: phase-1 run folder whose best.pt initialises the model; only
+    # the head trains, on a fixed balanced subset of the train split (iml.imbalance) or, with
+    # neg_per_pos > 0, on epochs of that many fresh negatives per positive
     finetune_from: str = ""
     scheduler: str = "none"  # none | cosine | step
+    warmup_epochs: int = 0  # linear LR warmup; the scheduler runs over the remaining epochs
     batch_size: int = 32
     epochs: int = 20
     early_stopping_patience: int = 0  # 0 = off; counts epochs without val improvement
@@ -180,10 +197,25 @@ class ExperimentConfig:
         if self.loss != "focal" and self.focal_gamma != 2.0:
             raise ValueError("focal_gamma is only used by loss=focal")
         augment_settings(self.augment)  # fail at config time, not in a DataLoader worker
+        if not self.clip_outliers >= 0:  # also rejects NaN
+            raise ValueError("clip_outliers must be >= 0 (0 = off)")
+        if self.normalize_wave not in ("none", "peak", "rms"):
+            raise ValueError(f"normalize_wave must be none|peak|rms, got {self.normalize_wave!r}")
+        if self.normalize_wave != "none" and self.normalize_input == "per_sample":
+            raise ValueError(
+                "normalize_wave is a no-op under normalize_input=per_sample (a gain only shifts "
+                "the log-mel by a constant); use normalize_input=global or none"
+            )
         if self.mc_dropout_samples > 0 and self.dropout <= 0:
             raise ValueError(
                 "mc_dropout_samples > 0 needs dropout > 0, otherwise MC dropout is a no-op"
             )
+        if self.neg_per_pos < 0:
+            raise ValueError("neg_per_pos must be >= 0 (0 = plain shuffled epochs)")
+        if self.neg_per_pos > 0 and self.class_weight != "none":
+            raise ValueError("neg_per_pos already rebalances the epochs; set class_weight=none")
+        if not 0 <= self.warmup_epochs < self.epochs:
+            raise ValueError("warmup_epochs must be in [0, epochs)")
 
     # ------------------------------------------------------------------ serialisation
     def to_dict(self) -> dict[str, Any]:
@@ -266,3 +298,34 @@ class ExperimentConfig:
             parts.append(f"{k.replace('_', '-')}{'-' if isinstance(v, str) else ''}{v}")
         slug = "_".join(parts)[:max_slug].rstrip("_-")
         return "_".join(p for p in (self.model, slug, self.config_hash()) if p)
+
+
+# =================================================================================================
+# milestone-2 protocol (docs/milestone2/TRAINING_PROTOCOL.md): from-scratch two-phase training.
+# Phase 1 trains the whole network on 16:1 epochs with fresh negatives; phase 2 (finetune_from)
+# retrains only the head on balanced epochs with fresh negatives. Use via iml.cli.two_phase.
+# =================================================================================================
+
+PHASE1_BASELINE: dict[str, Any] = {
+    "pretrained": False,
+    "init": "he",
+    "optimizer": "adamw",
+    "lr": 1e-3,
+    "weight_decay": 0.05,
+    "scheduler": "cosine",
+    "warmup_epochs": 2,
+    "neg_per_pos": 16,
+    "epochs": 60,
+    "early_stopping_patience": 15,
+    "batch_size": 32,
+    "grad_clip": 1.0,
+    "dropout": 0.2,
+}
+
+PHASE2_OVERRIDES: dict[str, Any] = {
+    "neg_per_pos": 1,
+    "lr": 1e-4,
+    "epochs": 15,
+    "early_stopping_patience": 5,
+    "warmup_epochs": 0,
+}
