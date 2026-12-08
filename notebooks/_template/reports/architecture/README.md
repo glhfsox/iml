@@ -7,9 +7,8 @@
 
 ## Summary
 
-- **Final model:** `<run name of the phase-2 run>`, chosen by mean phase-2 val EER over 3 seeds.
-- **Test (mean ± std over 3 seeds):** EER x.x ± x.x %, FAR x.x ± x.x %, FRR x.x ± x.x %
-  (chosen seed: FAR k/n, FRR k/n).
+- **Final model:** `<run name of the phase-2 run>`, chosen by phase-2 val EER.
+- **Test:** EER x.x %, FAR x.x % (k/n), FRR x.x % (k/n).
 - **Main finding:** <one sentence>.
 
 ## Setup
@@ -20,19 +19,19 @@
   `<overrides>`; phase 2 = head only, `PHASE2_OVERRIDES` + `<overrides>`.
 - Final preprocessing and augmentation: `clip_outliers=<...>`, `normalize_wave=<...>`,
   `normalize_input=<...>`, `augment=<... or off>`.
-- Budget: <N> two-phase runs, seeds 42 / 7 / 123 for every config in a conclusion.
+- Budget: <N> two-phase runs, seed 42.
 - Selection: phase-2 val EER (ties: val ROC-AUC); threshold = val FAR = FRR point, unchanged on test.
 
 ## All runs
 
 <!-- Paste `markdown_table(...)` from the notebook's last cell: every variant, both phases. -->
 
-| variant | phase | seeds | val EER | val FAR | val FRR | test EER | test FAR | test FRR |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| variant | phase | val EER | val FAR | val FRR | test EER | test FAR | test FRR |
+|---|---:|---:|---:|---:|---:|---:|---:|
 
 ## Figures
 
-![Test FAR / FRR / EER of baseline, stage-2 best and final, mean ± std over seeds](plots/comparison.png)
+![Test FAR / FRR / EER of baseline, stage-2 best and final](plots/comparison.png)
 
 ![Learning curves: loss, val EER and gradient norm per epoch](plots/curves.png)
 
@@ -41,11 +40,11 @@
 ## Findings
 
 <!-- One or two sentences per thing you varied (optimizer, LR, regularisation, preprocessing and
-     augmentation, ...), each with numbers and the baseline's seed std next to the difference. -->
+     augmentation, ...), each with numbers. -->
 
 ## Diagnosis and second iteration
 
-<!-- Symptom → what you checked → hypothesis → the one change you made → result on val (3 seeds).
+<!-- Symptom → what you checked → hypothesis → the one change you made → result on val.
      Also: did phase 2 help over phase 1, or only move the threshold? FAR on T vs VoxCeleb. -->
 
 ## Limitations

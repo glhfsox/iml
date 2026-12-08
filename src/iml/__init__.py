@@ -26,7 +26,6 @@ from iml.imbalance import (
 )
 from iml.models import build_model, count_params
 from iml.report import (
-    aggregate_seeds,
     group_rates,
     hardest,
     markdown_table,
@@ -88,7 +87,6 @@ __all__ = [
     "eer",
     # report (milestone-2 protocol)
     "results_table",
-    "aggregate_seeds",
     "group_rates",
     "hardest",
     "markdown_table",
