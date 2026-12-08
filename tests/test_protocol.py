@@ -12,7 +12,7 @@ from iml.augment import clip_outliers, normalize_wave
 from iml.cli import load_splits
 from iml.config import PHASE1_BASELINE, PHASE2_OVERRIDES, ExperimentConfig
 from iml.data import BalancedEpochSampler, LogMelSpectrogram
-from iml.report import aggregate_seeds, group_of, markdown_table, results_table, variant
+from iml.report import group_of, markdown_table, plot_comparison, results_table, variant
 from iml.runs import RunRecord
 from iml.train import _selection_score, build_scheduler
 
@@ -116,7 +116,7 @@ def _record(path, cfg, eer):
     return RunRecord(path, cfg, {"val": m, "best_epoch": 3, "eval_version": 2}, pd.DataFrame())
 
 
-def test_variants_and_seed_aggregation(tmp_path):
+def test_variants_and_report_table(tmp_path):
     base = ExperimentConfig(model="resnet18", **PHASE1_BASELINE)
     lr = base.with_overrides("lr=0.0003")
     p1 = tmp_path / "p1"
@@ -126,17 +126,9 @@ def test_variants_and_seed_aggregation(tmp_path):
         f"finetune_from={p1}", *(f"{k}={v}" for k, v in PHASE2_OVERRIDES.items())
     )
     assert (variant(base), variant(lr), variant(p2)) == ("baseline", "lr=0.0003", "lr=0.0003")
-    runs = [
-        _record(tmp_path / f"r{s}", base.with_overrides(f"seed={s}"), e)
-        for s, e in ((1, 0.1), (2, 0.2))
-    ]
-    runs.append(_record(tmp_path / "r3", p2, 0.05))
+    runs = [_record(tmp_path / "r1", base, 0.1), _record(tmp_path / "r3", p2, 0.05)]
     table = results_table(runs, splits=("val",))
     assert table.loc[0, "val_frr_count"] == "1/28"
-    agg = aggregate_seeds(table).set_index(["variant", "phase"])
-    assert agg.loc[("baseline", 1), "n_seeds"] == 2
-    assert agg.loc[("baseline", 1), "val_eer_mean"] == pytest.approx(0.15)
-    assert agg.loc[("lr=0.0003", 2), "n_seeds"] == 1
-    assert "| baseline  |       1 |       2 | 15.0% ± 7.1% |" in markdown_table(
-        table, splits=("val",)
-    )
+    md = markdown_table(table, splits=("val",))
+    assert "10.0%" in md and "5.0%" in md and "±" not in md and "seed" not in md
+    assert len(plot_comparison(table, split="val").axes) == 3  # one panel per metric

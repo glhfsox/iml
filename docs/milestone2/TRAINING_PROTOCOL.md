@@ -40,25 +40,24 @@ Compare these choices on val like every other config and state the final ones in
 
 ## Rules
 
-- **Choose on val only.** Pick by the mean phase-2 val EER over seeds. Open test in stage 5 only.
-- **Seeds 42 / 7 / 123** for every config you draw a conclusion from. A difference smaller than the baseline's seed
-  std is not a difference.
+- **Choose on val only.** Pick by the phase-2 val EER. Open test in stage 5 only.
+- **Seed 42** in every run (the default): do not change it.
 - **Report FAR / FRR / EER** with counts (val and test have only 28 allowed clips: 1 clip = 3.6 pp). For the final
   model also report errors per group (FAR on T / N / VoxCeleb, FRR per speaker).
 - **Every run you tried goes into the report.** All architectures get the same budget: about 30 two-phase runs.
 
 ## Stages
 
-0. **Baseline** on 3 seeds.
-1. **Explore** (seed 42). What you vary, the values and the order are up to you: the optimizer and its settings
+0. **Baseline**.
+1. **Explore**. What you vary, the values and the order are up to you: the optimizer and its settings
    (`lr`, `momentum`, `weight_decay`), `scheduler` / `warmup_epochs`, `dropout`, `init`, `batch_size`,
    `neg_per_pos`, `mc_dropout_samples` (evaluation only), preprocessing and augmentation, the phase-2 settings.
    Change one thing at a time against your current best, otherwise the table cannot tell what helped.
-2. **Seeds** for the best config and the runner-up; read the learning curves (loss, val EER, grad norm).
+2. **Learning curves** of the baseline, the best config and the runner-up (loss, val EER, grad norm).
 3. **Analysis** of the val-chosen run: score histograms, DET curve, errors per group, the most confident errors.
 4. **Diagnosis**: what the curves and the analysis show (never learns, underfits, overfits, unstable), then one
-   change per hypothesis, on 3 seeds.
-5. **Final config on 3 seeds**, then open test. Freeze the chosen phase-2 run with `make freeze RUN=...`.
+   change per hypothesis.
+5. **Final config**, then open test. Freeze the chosen phase-2 run with `make freeze RUN=...`.
 
 ## Deliverable: the PR to main
 

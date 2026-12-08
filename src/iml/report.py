@@ -2,16 +2,14 @@
 tables and the three figures every member's report uses, built from finished run folders.
 
 * tables: ``results_table`` (one row per run; every FAR/FRR also as error counts ``k/n``),
-  ``aggregate_seeds`` (mean and std over seeds per variant and phase), ``markdown_table`` (the
-  report's all-runs table), ``group_rates`` (FAR per
-  rejected group, FRR per allowed speaker), ``hardest`` (most confident errors);
-* figures: ``plot_comparison`` (variants x phases, mean ± std over seeds), ``plot_learning_curves``,
+  ``markdown_table`` (the report's all-runs table), ``group_rates`` (FAR per rejected group, FRR
+  per allowed speaker), ``hardest`` (most confident errors);
+* figures: ``plot_comparison`` (variants x phases), ``plot_learning_curves``,
   ``plot_scores`` (score histograms, DET curve, group rates of one run).
 
 Test stays hidden by default (``split="val"``, ``splits=("train", "val")``): open it in Stage 5.
 A *variant* names what a run changed relative to the protocol baseline (``PHASE1_BASELINE``; for a
-phase-2 run, its phase-1 variant plus any change to ``PHASE2_OVERRIDES``), so seeds of one config
-share a variant.
+phase-2 run, its phase-1 variant plus any change to ``PHASE2_OVERRIDES``).
 """
 
 from __future__ import annotations
@@ -37,7 +35,6 @@ __all__ = [
     "variant",
     "group_of",
     "results_table",
-    "aggregate_seeds",
     "markdown_table",
     "group_rates",
     "hardest",
@@ -50,8 +47,8 @@ __all__ = [
 COLORS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
 _TEXT, _GRID = "#191919", "#e5e5e5"
 _P2 = " + phase 2: "  # separates a phase-2 run's own changes from its phase-1 variant
-# not part of a variant: bookkeeping, the seed (aggregated over) and the phase-1 link
-_IGNORE = {"member", "topic", "tags", "notes", "num_workers", "export_onnx", "model", "seed"}
+# not part of a variant: bookkeeping and the phase-1 link
+_IGNORE = {"member", "topic", "tags", "notes", "num_workers", "export_onnx", "model"}
 _IGNORE.add("finetune_from")
 
 
@@ -88,7 +85,7 @@ def group_of(path: str | Path) -> str:
 
 
 def results_table(runs: list[RunRecord], splits=("train", "val")) -> pd.DataFrame:
-    """One row per run: variant, phase, seed, best epoch, and per split EER, FAR, FRR, macro-F1
+    """One row per run: variant, phase, best epoch, and per split EER, FAR, FRR, macro-F1
     plus ``<split>_far_count`` / ``<split>_frr_count`` as error counts ``k/n``. A run passed twice
     (e.g. the baseline that is also a sweep's starting point) gets one row."""
     runs = list({r.path: r for r in runs}.values())
@@ -106,7 +103,6 @@ def results_table(runs: list[RunRecord], splits=("train", "val")) -> pd.DataFram
             "model": r.cfg.model,
             "variant": variant(r.cfg),
             "phase": 2 if r.cfg.finetune_from else 1,
-            "seed": r.cfg.seed,
             "best_epoch": r.metrics.get("best_epoch"),
             "epochs_run": r.metrics.get("epochs_run"),
         }
@@ -122,27 +118,14 @@ def results_table(runs: list[RunRecord], splits=("train", "val")) -> pd.DataFram
     return pd.DataFrame(rows)
 
 
-def aggregate_seeds(table: pd.DataFrame) -> pd.DataFrame:
-    """Mean and std over seeds of every numeric metric, per (model, variant, phase); ``n_seeds``
-    counts the runs. A difference smaller than the std is not a finding."""
-    metric_cols = [c for c in table if re.match(r"^(train|val|test)_(eer|far|frr|macro_f1)$", c)]
-    g = table.groupby(["model", "variant", "phase"], sort=False)
-    out = g[metric_cols].agg(["mean", "std"])
-    out.columns = [f"{c}_{stat}" for c, stat in out.columns]
-    out.insert(0, "n_seeds", g.size())
-    return out.reset_index()
-
-
 def markdown_table(
     table: pd.DataFrame, splits=("val", "test"), metrics=("eer", "far", "frr")
 ) -> str:
-    """The report's all-runs table: one row per variant and phase, ``mean ± std`` over seeds."""
-    agg = aggregate_seeds(table)
-    out = agg[["variant", "phase", "n_seeds"]].rename(columns={"n_seeds": "seeds"})
+    """The report's all-runs table: one row per run (variant and phase), metrics in percent."""
+    out = table[["variant", "phase"]].copy()
     for s in splits:
         for m in metrics:
-            mean, std = agg[f"{s}_{m}_mean"], agg[f"{s}_{m}_std"].fillna(0)
-            out[f"{s} {m.upper()}"] = [f"{a:.1%} ± {b:.1%}" for a, b in zip(mean, std, strict=True)]
+            out[f"{s} {m.upper()}"] = table[f"{s}_{m}"].map("{:.1%}".format)
     return out.to_markdown(index=False)
 
 
@@ -203,16 +186,13 @@ def plot_comparison(
     path=None,
 ):
     """One architecture's runs, one panel per metric: per variant a phase-1 and a phase-2 bar
-    (mean ± std over seeds; a phase-2 variant is drawn next to the phase-1 run it started from),
-    the baseline's phase-2 mean ± std as a grey band, the seed count in the label."""
-    agg = aggregate_seeds(table)
-    p1 = agg[agg.phase == 1].set_index("variant")
-    p2 = agg[agg.phase == 2].set_index("variant")
+    (a phase-2 variant is drawn next to the phase-1 run it started from), the baseline's phase-2
+    value as a dashed line."""
+    p1 = table[table.phase == 1].set_index("variant")
+    p2 = table[table.phase == 2].set_index("variant")
     covered = {v.split(_P2)[0] for v in p2.index}
     variants = list(p2.index) + [v for v in p1.index if v not in covered]
     parents = [v.split(_P2)[0] for v in variants]
-    n1 = pd.Series(p1["n_seeds"].reindex(parents).to_numpy(), index=variants)
-    n = p2["n_seeds"].reindex(variants).fillna(n1)
     y, height = np.arange(len(variants)), 0.4
     fig, axes = plt.subplots(
         1, len(metrics), figsize=(4 * len(metrics) + 3, 0.5 * len(variants) + 1.5), sharey=True
@@ -222,24 +202,28 @@ def plot_comparison(
         col = f"{split}_{m}"
         base = [v for v in p2.index if v.split(_P2)[0] == baseline][:1]  # also with P2 changes
         if base:
-            mu, sd = p2.loc[base[0], f"{col}_mean"], np.nan_to_num(p2.loc[base[0], f"{col}_std"])
-            ax.axvspan(mu - sd, mu + sd, color="#d9d9d9", zorder=0, label="baseline phase 2 ± std")
+            ax.axvline(
+                p2.loc[base[0], col],
+                color="#888888",
+                lw=1,
+                ls="--",
+                zorder=3,
+                label="baseline phase 2",
+            )
         for j, d in enumerate((p1.reindex(parents), p2.reindex(variants))):
             ax.barh(
                 y + (j - 0.5) * height,
-                d[f"{col}_mean"],
+                d[col],
                 height - 0.04,
-                xerr=d[f"{col}_std"].fillna(0),
                 color=COLORS[j],
-                error_kw={"elinewidth": 1, "capsize": 2, "ecolor": _TEXT},
                 label=f"phase {j + 1}",
             )
-        ax.set_title(f"{split} {m.upper()} (mean ± std over seeds)", color=_TEXT)
+        ax.set_title(f"{split} {m.upper()}", color=_TEXT)
         ax.set_xlim(left=0)
         ax.xaxis.set_major_locator(MaxNLocator(4))
         ax.xaxis.set_major_formatter(PercentFormatter(1))
         _style(ax)
-    axes[0].set_yticks(y, [f"{v} (n={int(k)})" for v, k in zip(variants, n, strict=True)])
+    axes[0].set_yticks(y, variants)
     axes[0].invert_yaxis()
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(
@@ -264,7 +248,7 @@ def plot_learning_curves(runs: list[RunRecord], path=None):
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
     for r, color in zip(runs, COLORS, strict=False):
         h, best = r.history, r.metrics.get("best_epoch")
-        label = f"{variant(r.cfg)} (p{2 if r.cfg.finetune_from else 1}, s{r.cfg.seed})"
+        label = f"{variant(r.cfg)} (p{2 if r.cfg.finetune_from else 1})"
         axes[0].plot(h["epoch"], h["train_loss"], color=color, lw=2, label=label)
         axes[0].plot(h["epoch"], h["val_loss"], color=color, lw=2, ls="--")
         axes[1].plot(h["epoch"], h["val_eer"], color=color, lw=2)
