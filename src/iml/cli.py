@@ -1,6 +1,12 @@
-"""Command-line entry points, installed by uv as ``iml-train``, ``iml-sweep``, ``iml-compare``,
-``iml-export`` and ``iml-data`` (``<command>_main(argv=None)`` each), plus the data helpers they
-share with the notebooks (``load_splits``, ``check_run_data``, ...).
+"""Training from notebooks, and the command-line entry points.
+
+Notebooks (the way we train, see ``notebooks/_template``) use ``two_phase(cfg, data_dir)`` for the
+protocol's two phases and ``run_configs(configs, data_dir)`` for a list of configs: both train,
+cache finished runs and guard them against a changed dataset. ``load_splits`` returns the loaders
+alone.
+
+The same loop is also installed by uv as ``iml-train``, ``iml-sweep`` and ``iml-compare``, next
+to the tools ``iml-export`` and ``iml-data`` (``<command>_main(argv=None)`` each).
 
 ``iml-train --config app/models/configs/resnet18.json --data DIR [--set lr=0.01 --set epochs=5]``
     Runs one experiment headlessly (tmux/nohup on the server). The run folder is printed
@@ -124,7 +130,7 @@ __all__ = [
 def resolve_data_dir(data_dir: str | Path | None) -> Path:
     d = data_dir or os.environ.get("IML_DATA")
     if not d:
-        raise ValueError("no dataset: pass --data DIR or set $IML_DATA")
+        raise ValueError("no dataset: pass the folder (CLI: --data DIR) or set $IML_DATA")
     if not Path(d).is_dir():
         raise FileNotFoundError(f"dataset folder not found: {d}")
     return Path(d)
@@ -193,12 +199,13 @@ def check_run_data(out: Path, fp: dict, overwrite: bool) -> None:
     if not rec.exists():
         raise RuntimeError(
             f"{out} is finished but has no data.json (trained before data tracking, data unknown); "
-            "pass --overwrite to retrain it"
+            "pass overwrite=True (CLI: --overwrite) to retrain it"
         )
     old = load_json(rec)
     if old.get("sha1") != fp.get("sha1"):
         raise RuntimeError(
-            f"{out} was trained on different data ({old}); pass --overwrite to retrain it"
+            f"{out} was trained on different data ({old}); "
+            "pass overwrite=True (CLI: --overwrite) to retrain it"
         )
 
 

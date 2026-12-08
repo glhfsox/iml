@@ -168,26 +168,31 @@ clips are always the clean source audio. Clipping and normalization happen at ru
 
 ## Using a dataset
 
-```bash
-uv run iml-train --config app/models/configs/resnet18.json --data data/training_dataset_v2 --member <you> --topic <topic>
-export IML_DATA=data/training_dataset_v2                                         # or once per shell
+In a notebook (see `notebooks/_template`):
+
+```python
+from iml import PHASE1_BASELINE, ExperimentConfig, two_phase
+
+cfg = ExperimentConfig(model="resnet18", member="<you>", topic="<topic>", **PHASE1_BASELINE)
+phase1, phase2 = two_phase(cfg, "data/training_main")  # no folder given: $IML_DATA
 ```
 
 - `load_splits` validates the folder and builds one `SpectrogramDataset` per split. It refuses a
   dataset whose train or val split lacks a class (FAR/FRR/EER and the decision threshold are
   undefined without both) and warns if test does (its FAR/FRR/EER are then NaN).
 - CSV paths resolve relative to the selected dataset folder. For example, `audio/file.npy`
-  resolves to `data/training_dataset_v2/audio/file.npy` when that folder is selected. Relative
-  `--data` paths resolve from the process working directory.
+  resolves to `data/training_dataset_v2/audio/file.npy` when that folder is selected. A relative
+  dataset folder resolves from the working directory (the template notebook changes to the repo
+  root).
 - `ExperimentConfig.excerpt_sec` defaults to 3.0, matching stored clips. Training computes
   log-mel spectrograms and the configured preprocessing in memory without saving modified audio
   (next section). `cfg.augment` adds on-the-fly augmentation to the train split only (the
   section after it); it is off (`{}`) by default.
 - Each run writes the dataset fingerprint (manifests + clip bytes) to `data.json`. A finished run is
   only reused for the same dataset; for other data, or for runs from before data tracking (no
-  `data.json`), `iml-train`/`iml-sweep` stop and ask for `--overwrite`.
-- In notebooks: `load_splits(cfg, data_dir=DATA)`, and `check_run_data` / `record_run_data` from
-  `iml.cli` for the same guard (see `notebooks/_template`).
+  `data.json`), `two_phase` / `run_configs` raise until you pass `overwrite=True`.
+- `two_phase` and `run_configs` do all of the above; `load_splits(cfg, data_dir=DATA)` returns
+  the loaders alone.
 
 ## Run-time preprocessing
 
@@ -213,9 +218,8 @@ depend on these settings.
 - `clip_outliers` and `normalize_wave` enter the run name hash only when set, so existing run
   names are unchanged. Code: `clip_outliers`, `normalize_wave` in `src/iml/augment.py`.
 
-```bash
-uv run iml-train --config ... --data data/training_main \
-  --set clip_outliers=6.0 --set normalize_input=global --set normalize_wave=rms
+```python
+cfg = cfg.with_overrides("clip_outliers=6.0", "normalize_input=global", "normalize_wave=rms")
 ```
 
 ## Training-time augmentation
@@ -253,8 +257,8 @@ become a cue for the label. Each training epoch sees a new random version of eve
 "augment": {"spec": {}, "coloured_noise": {}, "background": {"snr_db": [15, 30]}, "reverb": {"p": 0.1}}
 ```
 
-```bash
-uv run iml-train --config ... --data data/training_main --set 'augment={"spec": {}, "coloured_noise": {}}'
+```python
+cfg = cfg.with_overrides('augment={"spec": {}, "coloured_noise": {}}')
 ```
 
 Unknown steps or keys and out-of-range values are rejected when the config is created.
@@ -291,7 +295,7 @@ recordings might contain incidental voices; none were found by name.
 
 **Train vs test banks: two different uses.** Training reads only `*/train` (the default `dir`).
 The `*/test` folders hold whole rooms and noise files that training never sees. They are not used
-by `iml-train`; they are reserved for an optional robustness evaluation, a separate noisy copy of
+in training; they are reserved for an optional robustness evaluation, a separate noisy copy of
 the val/test clips made once with a fixed seed, which would show how a model copes with noise
 and rooms it was not trained on. That evaluation is reported next to, never instead of, the
 normal clean val/test metrics, and is not built yet.

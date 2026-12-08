@@ -44,7 +44,7 @@ tests/              fast pytest; models are checked by real GPU runs, not by tes
 
 ## Training
 
-In a notebook, start from the template and follow the protocol:
+Training happens in notebooks: start from the template and follow the protocol.
 
 ```python
 from iml import ExperimentConfig, PHASE1_BASELINE, two_phase, results_table
@@ -53,13 +53,8 @@ phase1, phase2 = two_phase(cfg, "data/training_main")   # cached: finished runs 
 results_table([phase1, phase2])
 ```
 
-Headless, e.g. in tmux on the server (`make configs` writes the per-model baseline JSONs):
-
-```bash
-uv run iml-train --config app/models/configs/resnet18.json --data data/training_main --member <you> --topic x --set lr=3e-4
-uv run iml-sweep --config app/models/configs/resnet18.json --grid grid.json --data data/training_main --member <you> --topic x
-uv run iml-compare runs/<you>/x                      # table.csv + loss.png + val_metrics.png
-```
+A variant is the baseline plus `key=value` overrides, e.g.
+`cfg.with_overrides("lr=0.0003", 'augment={"spec": {}}')`; the template wraps this in `run(...)`.
 
 Every run writes `runs/<member>/<topic>/<model>_<changed fields>_<hash>/`, containing:
 - `config.json`, `data.json` (dataset sha1);
@@ -68,7 +63,7 @@ Every run writes `runs/<member>/<topic>/<model>_<changed fields>_<hash>/`, conta
 - `best.pt` (lowest val EER), `last.pt`;
 - `predictions_<split>.npz`, `model.onnx`.
 
-A finished folder is reused, never retrained (`--overwrite` / `overwrite=True` to redo). A finished folder trained
+A finished folder is reused, never retrained (`two_phase(..., overwrite=True)` to redo). A finished folder trained
 on other data raises an error instead of being reused.
 
 When `MLFLOW_TRACKING_URI` is set, `fit` logs the val/test quality metrics to MLflow (`make mlflow-up` on the
