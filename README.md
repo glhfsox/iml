@@ -130,7 +130,10 @@ precomputed spectrograms and cannot be loaded directly by `iml-train`.
 Original raw audio and source CSVs for the existing datasets are unavailable in this workspace
 and mounted data directory. `iml-data build` can build datasets from separately supplied raw
 recordings and labels; Telegram collector code exists only in Git history. The builder adds
-no noise/reverb/pitch augmentation, and `cfg.augment` is unused by the current training loader.
+no noise/reverb/pitch augmentation; stored clips are always clean. `cfg.augment` (off by default)
+augments the train split on the fly: SpecAugment, coloured noise, background noise and reverb.
+`uv run iml-data augment-banks` downloads and prepares the noise/RIR banks the last two need.
+See "Training-time augmentation" in [DATA_CONTRACT.md](DATA_CONTRACT.md).
 
 ## Server workflow
 

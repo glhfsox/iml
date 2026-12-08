@@ -27,6 +27,11 @@ share with the notebooks (``load_splits``, ``check_run_data``, ...).
     dependency group for non-WAV sources); ``validate`` checks any dataset folder against the
     contract.
 
+``iml-data augment-banks [--zip data/raw_augment/rirs_noises.zip] [--out data/augment]``
+    Downloads OpenSLR 28 (RIRS_NOISES, ~1.3 GB) if the zip is missing and builds the room
+    impulse response and background noise banks that ``cfg.augment`` (``reverb``, ``background``)
+    reads; see ``iml.augment``.
+
 How the commands obtain data: a dataset folder that follows DATA_CONTRACT.md.
 The dataset folder (``--data DIR`` or ``$IML_DATA``) holds ``train/val/test.csv`` with the columns
 ``path,allowed`` and the 3 s clips as ``.npy`` int16 arrays (contract v3). The manifests are the
@@ -399,8 +404,28 @@ def data_main(argv=None) -> None:
     b.add_argument("--overwrite", action="store_true", help="replace an existing dataset in --out")
     v = sub.add_parser("validate", help="check a dataset folder against DATA_CONTRACT.md")
     v.add_argument("data_dir")
+    a = sub.add_parser(
+        "augment-banks",
+        help="download OpenSLR 28 and build the reverb/background banks of cfg.augment",
+    )
+    a.add_argument(
+        "--zip",
+        default="data/raw_augment/rirs_noises.zip",
+        help="RIRS_NOISES zip; downloaded from OpenSLR if missing",
+    )
+    a.add_argument("--out", default="data/augment", help="bank folder (must not exist)")
+    a.add_argument("--rirs-per-room", type=int, default=10)
+    a.add_argument("--test-share", type=float, default=0.1, help="rooms/noises held out")
+    a.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
+    if args.cmd == "augment-banks":
+        from iml.augment import RIRS_NOISES_URL, build_banks, download
+
+        zip_path = download(RIRS_NOISES_URL, Path(args.zip))
+        info = build_banks(zip_path, args.out, args.rirs_per_room, args.test_share, seed=args.seed)
+        print(f"built {args.out}: files {info['files']}, hours {info['hours']}")
+        return
     if args.cmd == "build":
         from iml.preprocess import build
 
