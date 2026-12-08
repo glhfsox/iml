@@ -25,12 +25,13 @@ from typing import Any
 
 import numpy as np
 import torch
+from sklearn.metrics import roc_auc_score
 from torch import nn
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from iml.config import ExperimentConfig
-from iml.data import make_loaders
+from iml.data import SpectrogramDataset, make_loaders
 from iml.export import export_onnx, export_verified
 from iml.imbalance import (
     balanced_subset,
@@ -125,15 +126,24 @@ def build_optimizer(cfg: ExperimentConfig, model: nn.Module) -> torch.optim.Opti
 
 
 def build_scheduler(cfg: ExperimentConfig, optimizer: torch.optim.Optimizer):
-    if cfg.scheduler == "none":
+    """Per-epoch LR: ``warmup_epochs`` of linear warmup, then ``scheduler`` over the rest."""
+    if cfg.scheduler not in ("none", "cosine", "step"):
+        raise ValueError(f"scheduler must be none|cosine|step, got {cfg.scheduler!r}")
+    if cfg.scheduler == "none" and not cfg.warmup_epochs:
         return None
-    if cfg.scheduler == "cosine":
-        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
-    if cfg.scheduler == "step":
-        return torch.optim.lr_scheduler.StepLR(
-            optimizer, step_size=max(1, cfg.epochs // 3), gamma=0.1
-        )
-    raise ValueError(f"scheduler must be none|cosine|step, got {cfg.scheduler!r}")
+    warm, rest = cfg.warmup_epochs, cfg.epochs - cfg.warmup_epochs
+
+    def factor(epoch: int) -> float:
+        if epoch < warm:
+            return (epoch + 1) / (warm + 1)
+        e = epoch - warm
+        if cfg.scheduler == "cosine":
+            return 0.5 * (1 + math.cos(math.pi * e / rest))
+        if cfg.scheduler == "step":
+            return 0.1 ** (e // max(1, rest // 3))
+        return 1.0
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
 
 def class_weights(cfg: ExperimentConfig, loader: DataLoader) -> torch.Tensor | None:
@@ -199,6 +209,7 @@ def evaluate(
     scores, stds, labels = (torch.cat(t).cpu().numpy() for t in (scores, stds, labels))
     out = classification_metrics(labels, (scores >= threshold).astype(int), scores)
     out["loss"] = float(loss)
+    out["auc"] = float(roc_auc_score(labels, scores)) if len(np.unique(labels)) == 2 else math.nan
     out["threshold"] = float(threshold)
     if mc_samples > 0:
         out["mc_std_mean"] = float(stds.mean())
@@ -210,19 +221,23 @@ def _public(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in metrics.items() if not k.startswith("_")}
 
 
-def _selection_score(ev: dict[str, Any]) -> float:
-    """Higher is better: negative EER (threshold-free, the spec's criterion); macro-F1 if EER
-    is undefined (single-class validation set)."""
-    e = ev.get("eer", float("nan"))
-    return -e if math.isfinite(e) else ev["macro_f1"]
+def _selection_score(ev: dict[str, Any]) -> tuple[float, float]:
+    """Higher is better: negative EER (threshold-free, the spec's criterion; macro-F1 if EER is
+    undefined, single-class validation set), ties broken by ROC-AUC: with few positives in val
+    the EER is coarse and many epochs tie."""
+    e, auc = ev.get("eer", math.nan), ev.get("auc", math.nan)
+    return (-e if math.isfinite(e) else ev["macro_f1"], auc if math.isfinite(auc) else -math.inf)
 
 
-def train_one_epoch(model, loader, optimizer, device, scaler, cfg, loss_fn) -> float:
+def train_one_epoch(model, loader, optimizer, device, scaler, cfg, loss_fn) -> tuple[float, float]:
+    """One pass over ``loader``: mean training loss and mean gradient norm (before clipping;
+    steps whose gradients overflowed under AMP are left out of the mean)."""
     model.train()
     if cfg.finetune_from:
         keep_frozen_bn_eval(model)
-    total, n = 0.0, 0
+    total, n, norms = 0.0, 0, []
     use_amp = scaler is not None
+    max_norm = cfg.grad_clip if cfg.grad_clip > 0 else math.inf  # inf: measure, never clip
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         optimizer.zero_grad(set_to_none=True)
@@ -230,18 +245,18 @@ def train_one_epoch(model, loader, optimizer, device, scaler, cfg, loss_fn) -> f
             loss = loss_fn(model(x), y)
         if use_amp:
             scaler.scale(loss).backward()
-            if cfg.grad_clip > 0:
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            scaler.unscale_(optimizer)
+            norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             scaler.step(optimizer), scaler.update()
         else:
             loss.backward()
-            if cfg.grad_clip > 0:
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             optimizer.step()
+        if torch.isfinite(norm):
+            norms.append(norm.item())
         total += loss.item() * len(y)
         n += len(y)
-    return total / max(1, n)
+    return total / max(1, n), float(np.mean(norms)) if norms else math.nan
 
 
 def _export_run_onnx(out: Path, verbose: bool) -> float | None:
@@ -259,6 +274,16 @@ def _export_run_onnx(out: Path, verbose: bool) -> float | None:
         mb = path.stat().st_size / 1e6
         print(f"model.onnx written ({mb:.1f} MB, max |onnx - torch| {diff:.1e})")
     return diff
+
+
+def _report_loader(loader: DataLoader, cfg: ExperimentConfig) -> DataLoader:
+    """Ordered, non-random loader over the whole split for the final report (the train loader
+    shuffles, samples negatives with ``neg_per_pos`` and crops at random), so saved clip paths
+    line up with the scores."""
+    ds = loader.dataset
+    if isinstance(ds, SpectrogramDataset):
+        return make_loaders({"eval": SpectrogramDataset(ds.items, cfg, train=False)}, cfg)["eval"]
+    return loader
 
 
 def fit(
@@ -296,14 +321,21 @@ def fit(
     cfg.to_json(out / "config.json")
 
     model = build_model(cfg, load_pretrained=not cfg.finetune_from).to(device)
-    train_loader = loaders["train"]
-    if cfg.finetune_from:  # two-phase fine-tuning, phase 2: head only, balanced train subset
+    # rebuilt from cfg: loaders made for another config (e.g. phase 1) carry its sampler, seed
+    # and augmentation
+    train_ds = loaders["train"].dataset
+    if isinstance(train_ds, SpectrogramDataset):
+        train_ds = SpectrogramDataset(train_ds.items, cfg, train=True)
+    train_loader = make_loaders({"train": train_ds}, cfg, loaders["train"].num_workers)["train"]
+    if cfg.finetune_from:  # two-phase training, phase 2: head only, balanced train data
         src = Path(cfg.finetune_from)
+        src = src if src.is_absolute() else RUNS_ROOT.parent / src  # relative = to the repo root
         src = src / "best.pt" if src.is_dir() else src
         model.load_state_dict(load_checkpoint(src, device)["state_dict"])
         freeze_backbone(model)
-        balanced = {"train": balanced_subset(train_loader.dataset, cfg.seed)}
-        train_loader = make_loaders(balanced, cfg, train_loader.num_workers)["train"]
+        if not cfg.neg_per_pos:  # else the train loader already draws balanced epochs
+            balanced = {"train": balanced_subset(train_loader.dataset, cfg.seed)}
+            train_loader = make_loaders(balanced, cfg, train_loader.num_workers)["train"]
     train_model = torch.compile(model) if cfg.torch_compile else model
     optimizer = build_optimizer(cfg, model)
     scheduler = build_scheduler(cfg, optimizer)
@@ -317,20 +349,22 @@ def fit(
         n_params = count_params(model, trainable_only=False) / 1e6
         print(f"run: {out}\nmodel: {cfg.model} ({n_params:.2f}M params) on {device}")
 
+    report = {s: _report_loader(loader, cfg) for s, loader in loaders.items()}  # built from cfg
     history: list[dict[str, Any]] = []
-    best_score, best_epoch, bad_epochs = -math.inf, 0, 0
+    best_score, best_epoch, bad_epochs = (-math.inf, -math.inf), 0, 0
     epochs = tqdm(range(1, cfg.epochs + 1), disable=not verbose, unit="epoch")
     for epoch in epochs:
         t0 = time.time()
-        train_loss = train_one_epoch(
+        train_loss, grad_norm = train_one_epoch(
             train_model, train_loader, optimizer, device, scaler, cfg, loss_fn
         )
         row: dict[str, Any] = {
             "epoch": epoch,
             "train_loss": train_loss,
+            "grad_norm": grad_norm,
             "lr": optimizer.param_groups[0]["lr"],
         }
-        ev = _public(evaluate(model, loaders[select_split], device, loss_fn=loss_fn))
+        ev = _public(evaluate(model, report[select_split], device, loss_fn=loss_fn))
         row.update({f"val_{k}": v for k, v in ev.items() if k not in ("n", "n_pos", "n_neg")})
         row["time_s"] = time.time() - t0
         if scheduler is not None:
@@ -348,7 +382,7 @@ def fit(
         if score > best_score:
             best_score, best_epoch, bad_epochs = score, epoch, 0
             save_checkpoint(out / "best.pt", model, cfg, epoch, ev)
-        else:
+        elif epoch > cfg.warmup_epochs:  # patience starts after the warmup
             bad_epochs += 1
         if not math.isfinite(train_loss):
             print("non-finite training loss, stopping")
@@ -364,7 +398,7 @@ def fit(
     # train/val/test, both equally important).
     model.load_state_dict(load_checkpoint(out / "best.pt", device)["state_dict"])
     # same MC-dropout setting as the final report, so the threshold matches the scores it is used on
-    sel = evaluate(model, loaders[select_split], device, mc_samples=cfg.mc_dropout_samples)
+    sel = evaluate(model, report[select_split], device, mc_samples=cfg.mc_dropout_samples)
     _, thr = eer(sel["_labels"], sel["_scores"])
     threshold = thr if math.isfinite(thr) else 0.5
     metrics: dict[str, Any] = {
@@ -374,17 +408,20 @@ def fit(
         "select_split": select_split,
         "select_metric": "eer" if math.isfinite(sel.get("eer", float("nan"))) else "macro_f1",
         "decision_threshold": threshold,
+        "eval_version": 2,  # 2: train metrics over the whole ordered train split
     }
-    for split, loader in loaders.items():
+    for split, loader in report.items():
         res = evaluate(
             model, loader, device, mc_samples=cfg.mc_dropout_samples, threshold=threshold
         )
         metrics[split] = _public(res)
+        items = getattr(loader.dataset, "items", None)  # report loaders are ordered: aligned
         np.savez_compressed(
             out / f"predictions_{split}.npz",
             scores=res["_scores"],
             labels=res["_labels"],
             stds=res["_stds"],
+            **({"paths": np.array([str(p) for p, _ in items])} if items is not None else {}),
         )
     save_checkpoint(
         out / "best.pt",

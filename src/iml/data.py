@@ -15,8 +15,9 @@ Sections:
 * spectrogram: waveform -> log-mel, the obligatory input representation of the project:
   ``LogMelSpectrogram``, ``normalize``, ``n_frames``;
 * dataset: ``SpectrogramDataset`` over one split's ``(clip_path, label)`` list (see
-  ``read_split``) and ``make_loaders``. The train split is augmented on the fly per
-  ``cfg.augment`` (``iml.augment``); nothing augmented is ever written to disk.
+  ``read_split``), ``BalancedEpochSampler`` (``cfg.neg_per_pos``) and ``make_loaders``. The
+  train split is augmented on the fly per ``cfg.augment`` (``iml.augment``); nothing augmented
+  is ever written to disk.
 
 Building a dataset from raw recordings lives in ``iml.preprocess``.
 """
@@ -31,9 +32,9 @@ import torch
 import torchaudio.functional as AF
 import torchaudio.transforms as T
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
-from iml.augment import Augmenter
+from iml.augment import Augmenter, clip_outliers, normalize_wave
 from iml.config import ExperimentConfig
 from iml.contract import (  # noqa: F401  (re-exported: the contract is part of iml.data's API)
     CLIP_DTYPE,
@@ -50,6 +51,7 @@ from iml.contract import (  # noqa: F401  (re-exported: the contract is part of 
     read_split,
     validate_dataset,
 )
+from iml.imbalance import dataset_labels
 
 __all__ = [
     # contract
@@ -77,6 +79,7 @@ __all__ = [
     "n_frames",
     # dataset
     "SpectrogramDataset",
+    "BalancedEpochSampler",
     "make_loaders",
 ]
 
@@ -131,7 +134,8 @@ def crop_or_pad(wave: torch.Tensor, n_samples: int, random_crop: bool = False) -
 
 
 class LogMelSpectrogram(nn.Module):
-    """``(B, L)`` or ``(L,)`` waveform -> ``(B, 1, n_mels, T)`` log-mel in dB."""
+    """``(B, L)`` or ``(L,)`` waveform -> ``(B, 1, n_mels, T)`` log-mel in dB, after the waveform
+    preprocessing of ``cfg.clip_outliers`` and ``cfg.normalize_wave`` (per clip, off by default)."""
 
     def __init__(self, cfg: ExperimentConfig) -> None:
         super().__init__()
@@ -144,10 +148,14 @@ class LogMelSpectrogram(nn.Module):
         )
         self.to_db = T.AmplitudeToDB(stype="power", top_db=80.0)
         self.normalize_input = cfg.normalize_input
+        self.clip_outliers, self.normalize_wave = cfg.clip_outliers, cfg.normalize_wave
 
     def forward(self, wave: torch.Tensor) -> torch.Tensor:
         if wave.dim() == 1:
             wave = wave.unsqueeze(0)
+        # shortcut: the statistics include the zero padding of inputs shorter than excerpt_sec
+        # (app only; training clips are full length), preprocess before padding if that matters
+        wave = normalize_wave(clip_outliers(wave, self.clip_outliers), self.normalize_wave)
         spec = self.to_db(self.mel(wave)).unsqueeze(1)
         return normalize(spec, self.normalize_input)
 
@@ -216,19 +224,53 @@ class SpectrogramDataset(Dataset):
         return spec, int(label)
 
 
+class BalancedEpochSampler(Sampler[int]):
+    """Every epoch: all positives plus ``neg_per_pos`` times as many negatives, drawn afresh
+    (without replacement) each epoch, shuffled together. ``neg_per_pos=1`` is rotating balanced
+    undersampling; 16 keeps a 16:1 imbalance but cycles through all negatives over the epochs."""
+
+    def __init__(self, labels, neg_per_pos: float, seed: int = 0) -> None:
+        labels = np.asarray(labels)
+        self.pos, self.neg = np.flatnonzero(labels == 1), np.flatnonzero(labels == 0)
+        if len(self.pos) == 0 or len(self.neg) == 0:
+            raise ValueError("BalancedEpochSampler needs both classes")
+        self.n_neg = min(len(self.neg), round(neg_per_pos * len(self.pos)))
+        if self.n_neg == 0:
+            raise ValueError(
+                f"neg_per_pos={neg_per_pos} draws no negatives for {len(self.pos)} positives"
+            )
+        self.seed, self.epoch = seed, 0
+
+    def __len__(self) -> int:
+        return len(self.pos) + self.n_neg
+
+    def __iter__(self):
+        rng = np.random.default_rng((self.seed, self.epoch))
+        self.epoch += 1
+        idx = np.concatenate([self.pos, rng.choice(self.neg, self.n_neg, replace=False)])
+        rng.shuffle(idx)
+        return iter(idx.tolist())
+
+
 def make_loaders(
     datasets: dict[str, Dataset], cfg: ExperimentConfig, num_workers: int | None = None
 ) -> dict[str, DataLoader]:
-    """Build loaders for the given splits (``train`` shuffled + drop_last, others ordered)."""
+    """Build loaders for the given splits (``train`` shuffled + drop_last, others ordered).
+
+    With ``cfg.neg_per_pos > 0`` the train split is drawn by ``BalancedEpochSampler``."""
     workers = cfg.num_workers if num_workers is None else num_workers
     loaders = {}
     for split, ds in datasets.items():
         train = split == "train"
+        sampler = None
+        if train and cfg.neg_per_pos > 0:
+            sampler = BalancedEpochSampler(dataset_labels(ds), cfg.neg_per_pos, cfg.seed)
         loaders[split] = DataLoader(
             ds,
             batch_size=cfg.batch_size,
-            shuffle=train,
-            drop_last=train and len(ds) > cfg.batch_size,
+            shuffle=train and sampler is None,
+            sampler=sampler,
+            drop_last=train and len(ds if sampler is None else sampler) > cfg.batch_size,
             num_workers=workers,
             persistent_workers=workers > 0,
         )
