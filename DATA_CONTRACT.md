@@ -161,7 +161,9 @@ The pipeline lives in `src/iml/preprocess.py`:
 The builder writes clips and CSVs to a temporary sibling folder before moving them into the
 output dataset; the CLI validates the result afterward. Raw recordings must not live inside
 the output folder. Validation lives in `src/iml/contract.py`. The builder adds no background
-noise, reverberation or pitch augmentation and does not normalize waveform loudness.
+noise, reverberation or pitch augmentation and does not normalize waveform loudness: stored
+clips are always the clean source audio. Augmentation happens only at training time (see
+[Training-time augmentation](#training-time-augmentation)).
 
 ## Using a dataset
 
@@ -178,12 +180,99 @@ export IML_DATA=data/training_dataset_v2                                        
   `--data` paths resolve from the process working directory.
 - `ExperimentConfig.excerpt_sec` defaults to 3.0, matching stored clips. Training computes
   log-mel spectrograms and configured spectrogram normalization in memory without saving
-  modified audio. `cfg.augment` is currently unused by the loader.
+  modified audio. `cfg.augment` adds on-the-fly augmentation to the train split only (next
+  section); it is off (`{}`) by default.
 - Each run writes the dataset fingerprint (manifests + clip bytes) to `data.json`. A finished run is
   only reused for the same dataset; for other data, or for runs from before data tracking (no
   `data.json`), `iml-train`/`iml-sweep` stop and ask for `--overwrite`.
 - In notebooks: `load_splits(cfg, data_dir=DATA)`, and `check_run_data` / `record_run_data` from
   `iml.cli` for the same guard (see `notebooks/_template`).
+
+## Training-time augmentation
+
+Augmentation is part of training, not of a dataset: no augmented clip is ever written, the
+contract above is unchanged, and the dataset fingerprint does not depend on it. Code:
+`src/iml/augment.py`; settings and defaults: `AUGMENT_DEFAULTS` in `src/iml/config.py`.
+
+**Where it applies.** `SpectrogramDataset` augments only when built with `train=True`, i.e. the
+**train split**. Val and test are always the stored clips, so checkpoint selection (val EER), the
+decision threshold and the reported metrics stay comparable with non-augmented runs. Every draw
+is made the same way for both classes (`allowed` 0 and 1), so the augmentation itself can never
+become a cue for the label. Each training epoch sees a new random version of every clip.
+
+**Pipeline**, each step applied independently with its probability `p`:
+
+| Step | Key | Acts on | What it does | Defaults |
+|---|---|---|---|---|
+| 1 | `reverb` | waveform | convolve with a room impulse response (RIR) from the reverb bank, aligned on the direct path, original RMS kept | `p` 0.2, `max_rir_sec` 1.0 |
+| 2 | `background` | waveform | add a random excerpt of a recorded noise from the background bank (short noises are looped) | `p` 0.3, `snr_db` [10, 30] |
+| 3 | `coloured_noise` | waveform | add synthetic noise with power spectrum ~ 1/f^exponent (−1 blue, 0 white, 1 pink, 2 brown) | `p` 0.3, `snr_db` [15, 35], `exponent` [−1, 2] |
+| 4 | `spec` | normalized log-mel | SpecAugment: frequency and time masks of random width, filled with the spectrogram's mean | `p` 0.5, 2 × ≤ 8 mel bins, 2 × ≤ 25 frames |
+
+- SNR and exponent are drawn uniformly from their `[low, high]` range. Signal power is that of the
+  whole 3 s clip (≥ 60 % speech by contract). A mixture above full scale is scaled to peak 1.
+- Masks are applied after input normalization and filled with the mean (0 under `per_sample`).
+  Masking before normalization with 0 dB would insert the loudest possible value instead.
+- Frequency masks are kept narrow because pitch and formants are the speaker's identity.
+- There is no pitch shift or speed change: both alter the apparent speaker, so an `allowed=1`
+  clip would no longer sound like the allowed person.
+
+**Configuration.** A step is on when its key is present; the given keys override its defaults:
+
+```json
+"augment": {"spec": {}, "coloured_noise": {}, "background": {"snr_db": [15, 30]}, "reverb": {"p": 0.1}}
+```
+
+```bash
+uv run iml-train --config ... --data data/training_main --set 'augment={"spec": {}, "coloured_noise": {}}'
+```
+
+Unknown steps or keys and out-of-range values are rejected when the config is created.
+`augment` is part of the run name hash, so augmented and clean runs never share a folder; `{}`
+leaves existing run names unchanged. Randomness comes from torch's generator, which DataLoader
+seeds per worker from `cfg.seed`: a run repeats for the same seed and `num_workers`. Cost: about
+2 ms per clip with every step on (CPU, in the DataLoader workers).
+
+**Noise and RIR banks.** `reverb` and `background` read recordings from banks built once per
+machine (`data/` is not synced, so run this on the server too):
+
+```bash
+uv run iml-data augment-banks          # downloads ~1.3 GB to data/raw_augment/ if missing
+```
+
+Source: [OpenSLR 28, RIRS_NOISES](https://www.openslr.org/28/) (Apache 2.0), the standard noise
+set of Kaldi speaker-recognition recipes. The command writes, at 16 kHz mono:
+
+```
+data/augment/
+  bank.json                 # source URL, zip SHA-256, seed, selection, file counts, hours
+  reverb/{train,test}/      # simulated small- and medium-room RIRs, 10 per room, float32 .npy
+  background/{train,test}/  # point-source + diffuse (isotropic) noises, channel 0, int16 .npy
+```
+
+| Bank | train | test | 
+|---|---:|---:|
+| reverb | 3,600 RIRs (360 rooms, 0.76 h) | 400 RIRs (40 rooms) |
+| background | 832 files (6.1 h) | 93 files (0.55 h) |
+
+Large-room simulated RIRs are left out (long, very reverberant tails). Files shorter than 0.25 s
+are skipped (10 files). The source labels noise types but not content, so a few freesound
+recordings might contain incidental voices; none were found by name.
+
+**Train vs test banks: two different uses.** Training reads only `*/train` (the default `dir`).
+The `*/test` folders hold whole rooms and noise files that training never sees. They are not used
+by `iml-train`; they are reserved for an optional robustness evaluation, a separate noisy copy of
+the val/test clips made once with a fixed seed, which would show how a model copes with noise
+and rooms it was not trained on. That evaluation is reported next to, never instead of, the
+normal clean val/test metrics, and is not built yet.
+
+Augmenting with a fixed bank does not make the model overfit to those noises as long as they are
+assigned independently of the label: memorizing a noise cannot help predict `allowed`. Using it
+on both classes also weakens the channel shortcut described in [Known
+limitations](#known-limitations). An earlier offline experiment (`notebooks/glhfsox/reports`)
+found heavy noise, reverb and pitch shift on every clip clearly worse than clean training,
+hence the mild SNRs, the probabilities below 1 and no pitch shift here. Compare each step
+against a clean baseline before combining them.
 
 ## Changing the contract
 

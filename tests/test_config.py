@@ -6,7 +6,9 @@ from iml.config import ExperimentConfig
 
 
 def test_json_roundtrip(tmp_path):
-    cfg = ExperimentConfig(model="efficientnetv2_s", lr=0.01, augment={"time_mask": 20}, tags=["a"])
+    cfg = ExperimentConfig(
+        model="efficientnetv2_s", lr=0.01, augment={"spec": {"time_width": 20}}, tags=["a"]
+    )
     cfg.to_json(tmp_path / "c.json")
     assert ExperimentConfig.from_json(tmp_path / "c.json") == cfg
 

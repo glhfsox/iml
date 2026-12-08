@@ -34,6 +34,67 @@ _BOOKKEEPING = {"member", "topic", "tags", "notes", "num_workers", "export_onnx"
 # Fields added after runs existed: hashed only when changed, so older run folders keep their names.
 _HASHED_IF_SET = {"loss", "focal_gamma", "finetune_from"}
 
+# Training-time augmentation (``cfg.augment``, applied by ``iml.augment.Augmenter``). A transform
+# is on when its name is a key of ``cfg.augment``; its settings are these defaults, overridden by
+# the keys given, e.g. ``{"spec": {}, "background": {"snr_db": [5, 20]}}``. ``p`` is the
+# probability that the transform is applied to a training clip; every draw is independent of the
+# clip's label. Keys are listed in the order the transforms run (DATA_CONTRACT.md, "Training-time
+# augmentation"). ``dir`` paths are relative to the working directory, like ``--data``.
+AUGMENT_DEFAULTS: dict[str, dict[str, Any]] = {
+    # convolve with a room impulse response from the bank (iml-data augment-banks)
+    "reverb": {"p": 0.2, "dir": "data/augment/reverb/train", "max_rir_sec": 1.0},
+    # mix in a random excerpt of a recorded noise from the bank, SNR drawn uniformly in dB
+    "background": {"p": 0.3, "dir": "data/augment/background/train", "snr_db": [10.0, 30.0]},
+    # synthetic noise with power spectrum ~ 1/f^exponent, exponent drawn uniformly:
+    # -2 violet, -1 blue, 0 white, 1 pink, 2 brown
+    "coloured_noise": {"p": 0.3, "snr_db": [15.0, 35.0], "exponent": [-1.0, 2.0]},
+    # SpecAugment on the normalised log-mel: each mask width drawn uniformly in [0, *_width]
+    "spec": {"p": 0.5, "freq_masks": 2, "freq_width": 8, "time_masks": 2, "time_width": 25},
+}
+_AUGMENT_RANGES = {"snr_db", "exponent"}  # [low, high] pairs
+_AUGMENT_COUNTS = {"freq_masks", "freq_width", "time_masks", "time_width"}  # integers >= 0
+
+
+def augment_settings(augment: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The enabled transforms of ``cfg.augment`` with defaults filled in, in pipeline order.
+
+    Raises ``ValueError`` for unknown transforms or keys and out-of-range values. ``{}`` (the
+    default) means no augmentation.
+    """
+    if not isinstance(augment, dict):
+        raise ValueError(f"augment must be a dict, got {type(augment).__name__}")
+    unknown = set(augment) - set(AUGMENT_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            f"unknown augment transform(s) {sorted(unknown)}; expected {list(AUGMENT_DEFAULTS)}"
+        )
+    out = {}
+    for name, defaults in AUGMENT_DEFAULTS.items():
+        if name not in augment:
+            continue
+        given = augment[name]
+        if not isinstance(given, dict):
+            raise ValueError(f"augment.{name} must be a dict of settings ({{}} = defaults)")
+        bad = set(given) - set(defaults)
+        if bad:
+            raise ValueError(
+                f"unknown augment.{name} key(s) {sorted(bad)}; expected {list(defaults)}"
+            )
+        s = {**defaults, **given}
+        if not 0.0 <= s["p"] <= 1.0:
+            raise ValueError(f"augment.{name}.p must be in [0, 1], got {s['p']}")
+        for key in _AUGMENT_RANGES & set(s):
+            r = s[key]
+            if not (isinstance(r, list | tuple) and len(r) == 2 and r[0] <= r[1]):
+                raise ValueError(f"augment.{name}.{key} must be [low, high] with low <= high")
+        for key in _AUGMENT_COUNTS & set(s):
+            if not (isinstance(s[key], int) and s[key] >= 0):
+                raise ValueError(f"augment.{name}.{key} must be an integer >= 0")
+        if "max_rir_sec" in s and not s["max_rir_sec"] > 0:
+            raise ValueError(f"augment.{name}.max_rir_sec must be > 0")
+        out[name] = s
+    return out
+
 
 @dataclass
 class ExperimentConfig:
@@ -70,7 +131,8 @@ class ExperimentConfig:
     hop_length: int = 160  # 10 ms at 16 kHz
     n_mels: int = 80
     normalize_input: str = "per_sample"  # none | per_sample | global
-    augment: dict[str, Any] = field(default_factory=dict)  # see iml.data.SpectrogramDataset (later)
+    # training-time augmentation of the train split: {} = off; see AUGMENT_DEFAULTS / iml.augment
+    augment: dict[str, Any] = field(default_factory=dict)
 
     # --- optimisation ---
     optimizer: str = "adam"  # sgd | adam | adamw
@@ -117,6 +179,7 @@ class ExperimentConfig:
             raise ValueError("soft_f1 weighs the classes equally by itself; set class_weight=none")
         if self.loss != "focal" and self.focal_gamma != 2.0:
             raise ValueError("focal_gamma is only used by loss=focal")
+        augment_settings(self.augment)  # fail at config time, not in a DataLoader worker
         if self.mc_dropout_samples > 0 and self.dropout <= 0:
             raise ValueError(
                 "mc_dropout_samples > 0 needs dropout > 0, otherwise MC dropout is a no-op"

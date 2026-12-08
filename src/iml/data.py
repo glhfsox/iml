@@ -15,7 +15,8 @@ Sections:
 * spectrogram: waveform -> log-mel, the obligatory input representation of the project:
   ``LogMelSpectrogram``, ``normalize``, ``n_frames``;
 * dataset: ``SpectrogramDataset`` over one split's ``(clip_path, label)`` list (see
-  ``read_split``) and ``make_loaders``.
+  ``read_split``) and ``make_loaders``. The train split is augmented on the fly per
+  ``cfg.augment`` (``iml.augment``); nothing augmented is ever written to disk.
 
 Building a dataset from raw recordings lives in ``iml.preprocess``.
 """
@@ -32,6 +33,7 @@ import torchaudio.transforms as T
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
+from iml.augment import Augmenter
 from iml.config import ExperimentConfig
 from iml.contract import (  # noqa: F401  (re-exported: the contract is part of iml.data's API)
     CLIP_DTYPE,
@@ -183,8 +185,12 @@ class SpectrogramDataset(Dataset):
     """``items`` = list of ``(clip_path, label)`` (``.npy`` contract clips; other audio files are
     read with ``load_wav``). Returns ``(spec (1, n_mels, T), label)``.
 
-    Training mode takes a random excerpt from each recording, eval mode the centre one.
-    Augmentation (``cfg.augment``) will be plugged in here once data exists.
+    Training mode takes a random excerpt from each recording, eval mode the centre one (with the
+    3 s contract clips and ``excerpt_sec=3`` both are the whole clip).
+
+    Training mode also applies ``cfg.augment`` on the fly (``iml.augment.Augmenter``): reverb,
+    background and coloured noise on the waveform, then SpecAugment on the normalised log-mel.
+    Eval mode never augments, so val/test metrics are always measured on the stored clips.
     """
 
     def __init__(self, items: list[tuple[str | Path, int]], cfg: ExperimentConfig, train: bool):
@@ -193,6 +199,7 @@ class SpectrogramDataset(Dataset):
         self.train = train
         self.n_samples = int(cfg.excerpt_sec * cfg.sample_rate)
         self.to_spec = LogMelSpectrogram(cfg)
+        self.augment = Augmenter(cfg.augment, cfg.sample_rate) if train and cfg.augment else None
 
     def __len__(self) -> int:
         return len(self.items)
@@ -201,7 +208,11 @@ class SpectrogramDataset(Dataset):
         path, label = self.items[i]
         wave = load_clip(path, self.cfg.sample_rate)
         wave = crop_or_pad(wave, self.n_samples, random_crop=self.train)
+        if self.augment:
+            wave = self.augment.wave(wave)
         spec = self.to_spec(wave).squeeze(0)
+        if self.augment:
+            spec = self.augment.spec(spec)
         return spec, int(label)
 
 
