@@ -286,6 +286,44 @@ def _report_loader(loader: DataLoader, cfg: ExperimentConfig) -> DataLoader:
     return loader
 
 
+def _evaluate_and_save(model, loader, device, cfg, threshold, path):
+    res = evaluate(model, loader, device, mc_samples=cfg.mc_dropout_samples, threshold=threshold)
+    items = getattr(loader.dataset, "items", None)  # report loaders are ordered
+    np.savez_compressed(
+        path,
+        scores=res["_scores"],
+        labels=res["_labels"],
+        stds=res["_stds"],
+        **({"paths": np.array([str(p) for p, _ in items])} if items is not None else {}),
+    )
+    return _public(res)
+
+
+def evaluate_saved_test(run: RunRecord, test_loader: DataLoader, device=None) -> RunRecord:
+    """Evaluate the saved checkpoint at its validation threshold without retraining."""
+    if run.metrics.get("select_split") != "val":
+        raise ValueError("held-out evaluation requires a validation-selected run")
+    predictions = run.path / "predictions_test.npz"
+    if "test" in run.metrics and predictions.exists():
+        return run
+    device = device or get_device()
+    cfg = run.cfg
+    seed_everything(cfg.seed)
+    model = build_model(cfg, load_pretrained=False).to(device)
+    model.load_state_dict(load_checkpoint(run.path / "best.pt", device)["state_dict"])
+    metrics = dict(run.metrics)
+    metrics["test"] = _evaluate_and_save(
+        model,
+        _report_loader(test_loader, cfg),
+        device,
+        cfg,
+        metrics["decision_threshold"],
+        predictions,
+    )
+    save_json(metrics, run.path / "metrics.json")
+    return load_run(run.path)
+
+
 def fit(
     cfg: ExperimentConfig,
     loaders: dict[str, DataLoader],
@@ -411,17 +449,8 @@ def fit(
         "eval_version": 2,  # 2: train metrics over the whole ordered train split
     }
     for split, loader in report.items():
-        res = evaluate(
-            model, loader, device, mc_samples=cfg.mc_dropout_samples, threshold=threshold
-        )
-        metrics[split] = _public(res)
-        items = getattr(loader.dataset, "items", None)  # report loaders are ordered: aligned
-        np.savez_compressed(
-            out / f"predictions_{split}.npz",
-            scores=res["_scores"],
-            labels=res["_labels"],
-            stds=res["_stds"],
-            **({"paths": np.array([str(p) for p, _ in items])} if items is not None else {}),
+        metrics[split] = _evaluate_and_save(
+            model, loader, device, cfg, threshold, out / f"predictions_{split}.npz"
         )
     save_checkpoint(
         out / "best.pt",
