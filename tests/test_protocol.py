@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from iml.augment import clip_outliers, normalize_wave
-from iml.cli import load_splits
+from iml.cli import evaluate_run_test, load_splits, run_configs
 from iml.config import PHASE1_BASELINE, PHASE2_OVERRIDES, ExperimentConfig
 from iml.data import BalancedEpochSampler, LogMelSpectrogram
 from iml.report import group_of, markdown_table, plot_comparison, results_table, variant
@@ -132,3 +132,37 @@ def test_variants_and_report_table(tmp_path):
     md = markdown_table(table, splits=("val",))
     assert "10.0%" in md and "5.0%" in md and "±" not in md and "seed" not in md
     assert len(plot_comparison(table, split="val").axes) == 3  # one panel per metric
+
+
+def test_deferred_test_uses_validation_threshold_and_clears_stale_scores(
+    tiny_data, tmp_path, monkeypatch
+):
+    """Use a tiny classifier while exercising the real train and test data paths."""
+    monkeypatch.setattr(
+        "iml.train.build_model",
+        lambda *args, **kwargs: torch.nn.Sequential(
+            torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(1, 2)
+        ),
+    )
+    cfg = ExperimentConfig(
+        pretrained=False, epochs=1, batch_size=16, num_workers=0, export_onnx=False
+    )
+    options = dict(runs_root=tmp_path, device=torch.device("cpu"), track=False)
+    (run,) = run_configs([cfg], tiny_data, defer_test=True, **options)
+    predictions = run.path / "predictions_test.npz"
+    assert "test" not in run.metrics and not predictions.exists()
+
+    checkpoint = (run.path / "best.pt").read_bytes()
+    evaluated = evaluate_run_test(run, tiny_data, device=options["device"])
+    assert evaluated.metrics["test"]["threshold"] == run.metrics["decision_threshold"]
+    with np.load(predictions) as scores:
+        accepted = scores["scores"] >= run.metrics["decision_threshold"]
+        labels = scores["labels"]
+        assert evaluated.metrics["test"]["far"] == np.mean(accepted[labels == 0])
+        assert evaluated.metrics["test"]["frr"] == np.mean(~accepted[labels == 1])
+    assert (run.path / "best.pt").read_bytes() == checkpoint
+
+    (retrained,) = run_configs([cfg], tiny_data, defer_test=True, overwrite=True, **options)
+    assert "test" not in retrained.metrics and not predictions.exists()
+    (cached,) = run_configs([cfg], tiny_data, **options)
+    assert cached.metrics["test"]["threshold"] == retrained.metrics["decision_threshold"]

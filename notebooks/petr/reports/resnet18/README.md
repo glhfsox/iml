@@ -2,14 +2,14 @@
 
 ## Summary
 
-- **Final phase 2** — dropout=0.4 (7af247), selected by validation EER and ROC-AUC.
+- **Final phase 2** — dropout=0.4, lr=0.0001. Run `resnet18_dropout0.4_early-stopping-patience5_epochs15_finetune-from-x_7af247`, selected by validation EER and ROC-AUC.
 - **Test** — EER 0.847%, FAR 0.220% (28/12,750), FRR 21.43% (6/28), at validation threshold 0.843243.
 - **Main finding** — baseline validation EER was 0.070%, compared with 0.047% for the selected run. On held-out test the selected run had higher EER than the baseline (0.847% vs 0.627%).
 
 ## Setup
 
 - data/training_main, contract v3, SHA-1 97305fb186bf7908636767210487c36394ca4f80. Allowed/rejected counts are 228/73,269 train, 28/6,395 validation and 28/12,750 test.
-- 27 two-phase configurations, each with seed 42. The full ResNet-18 starts from random weights and samples negatives at 16:1. The frozen backbone is then reused while the head trains at 1:1.
+- 27 two-phase configurations, all with seed 42. Phase 1 uses `PHASE1_BASELINE` plus dropout=0.4 for the final model. It trains the full network from scratch with cross-entropy and 16:1 sampling. Phase 2 applies `PHASE2_OVERRIDES`, reuses the frozen backbone and trains the head at 1:1.
 - Final preprocessing uses normalize_input=per_sample, normalize_wave=none, clip_outliers=0.0 and augmentation off. All settings are in the notebook.
 - Train and validation share zero recording IDs or exact waveform hashes. VoxCeleb contributes 6,360 of 6,395 validation negatives. In a seed-42 waveform sample, median train RMS was −25.3 dBFS for VoxCeleb and −22.9 dBFS for locally recorded negatives. The 4σ and 6σ settings affect about 0.52–0.73% and 0.05–0.09% of samples respectively.
 
@@ -50,13 +50,14 @@ Each cell gives **EER / FAR (false accepts) / FRR (false rejects)** in percent. 
 ## Figures
 
 - [Test comparison](plots/comparison.png) — FAR, FRR and EER for the stage-5 references.
-- [Learning curves](plots/curves.png) — baseline, validation leader and runner-up. Dots mark the kept epochs.
+- Learning curves by run — phase 1 [dropout=0.4, lr=0.001](plots/curves_p1_dropout0.4_lr0.001.png), phase 2 [dropout=0.4, lr=0.0001](plots/curves.png) and [dropout=0.4, lr=0.0003](plots/curves_p2_dropout0.4_lr0.0003.png), and baseline [phase 1](plots/curves_baseline_p1.png) / [phase 2](plots/curves_baseline_p2.png). The dotted line marks the saved epoch.
 - [Final test scores](plots/scores.png) — score distributions and threshold, DET curve, and errors by group.
 
 ## Findings
 
 - Phase-1 dropout 0.4 led the sweep with phase-2 validation EER 0.047% and six false accepts, compared with nine for the baseline. Dropout 0 and several phase-2 changes tied on EER. Validation ROC-AUC broke ties where it differed.
-- The default phase-1 learning rate beat 0.0003 and 0.003. SpecAugment was the strongest augmentation tested (0.070% validation EER). The additional waveform clamping and log-mel normalization settings did not improve the validation leader.
+- The default phase-1 learning rate gave 0.070% validation EER, ahead of 0.0003 (0.868%) and 0.003 (0.109%). With dropout 0.4, the best weight-decay alternative gave 0.063%, Xavier tied at 0.047%, and the step scheduler and alternative warmups gave 0.149–0.235%.
+- Without augmentation the leader reached 0.047%. SpecAugment led the augmentation trials at 0.070%. The best alternative input-normalization and clipping settings reached 0.078% and 0.109%, respectively. The phase-2 learning rate, weight decay and dropout changes tied at 0.047%.
 
 ## Diagnosis and second iteration
 
@@ -70,4 +71,4 @@ Each cell gives **EER / FAR (false accepts) / FRR (false rejects)** in percent. 
 
 ## Reproduce
 
-Run the stages in [the experiment notebook](../../resnet18/experiments.ipynb) in order on the Coder GPU. The notebook reuses completed runs under the experiment topic. Freeze the final phase-2 checkpoint with its printed run path using the make freeze target. Training protocol base commit is 99f784a.
+Run the stages in [the experiment notebook](../../resnet18/experiments.ipynb) in order on the Coder GPU. The notebook reuses completed runs under the experiment topic. Freeze the final phase-2 checkpoint with its printed run path using the make freeze target. Training run code is in commit `2d89b3e`.

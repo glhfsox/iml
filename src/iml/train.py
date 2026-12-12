@@ -356,6 +356,8 @@ def fit(
     seed_everything(cfg.seed)
     out.mkdir(parents=True, exist_ok=True)
     (out / "model.onnx").unlink(missing_ok=True)  # never ship a previous run's graph
+    if "test" not in loaders:
+        (out / "predictions_test.npz").unlink(missing_ok=True)
     cfg.to_json(out / "config.json")
 
     model = build_model(cfg, load_pretrained=not cfg.finetune_from).to(device)
