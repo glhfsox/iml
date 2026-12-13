@@ -73,4 +73,6 @@
 
 ## Reproduce
 
-Notebook: `notebooks/michal/convnext_tiny/experiments.ipynb`. Saved metrics and checkpoints: `runs/michal/convnext_tiny/`. Final frozen model: `app/models/speaker_verification/convnext_tiny`. Code base commit: `99f784a`.
+Experiment configurations and results are documented in the tables above.
+Training used the repository's `iml.two_phase` pipeline with seed 42.
+The final model was exported using `make freeze`.
