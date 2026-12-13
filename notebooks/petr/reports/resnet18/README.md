@@ -3,8 +3,8 @@
 ## Summary
 
 - **Final phase 2** — dropout=0.4, lr=0.0001. Run `resnet18_dropout0.4_early-stopping-patience5_epochs15_finetune-from-x_7af247`, selected by validation EER and ROC-AUC.
-- **Test** — EER 0.847%, FAR 0.220% (28/12,750), FRR 21.43% (6/28), at validation threshold 0.843243.
-- **Main finding** — baseline validation EER was 0.070%, compared with 0.047% for the selected run. On held-out test the selected run had higher EER than the baseline (0.847% vs 0.627%).
+- **Test** — at the validation threshold of 0.843243, FAR was 0.220% (28/12,750) and FRR was 21.43% (6/28). Test EER was 0.847%.
+- **Main finding** — at the validation threshold, the model rejected 6 of 28 allowed test clips despite an aggregate test FAR of 0.220%. It also accepted all seven clips from unauthorized group T. The selected run had lower EER on validation (0.047% vs 0.070% for the baseline) and higher EER on test (0.847% vs 0.627%).
 
 ## Setup
 
@@ -67,7 +67,9 @@ Each cell gives **EER / FAR (false accepts) / FRR (false rejects)** in percent. 
 
 ## Limitations
 
-- The 28 allowed validation clips come from six recordings. One allowed clip moves validation or test FRR by 3.57 percentage points. All seven T clips were accepted on test. Its small support limits subgroup estimates, but the result is masked by the overall FAR dominated by VoxCeleb.
+- **The threshold did not transfer well to test.** At the validation threshold of 0.843243, the selected model rejected 0/28 allowed clips on validation and 6/28 on test (FRR 21.43%). The baseline showed a similar change at its own validation threshold, from 0/28 to 7/28. Test EER of 0.847% describes where the two error rates approximately meet as the threshold varies. At the fixed threshold, FAR and FRR differed by 21.21 percentage points.
+- **The test set gives very different coverage to the two errors.** The 28 allowed clips come from six recordings on validation and eight on test. A single clip moves FRR by 3.57 percentage points. VoxCeleb makes up 12,715 of 12,750 unauthorized test clips (99.7%), so the aggregate FAR mostly reflects performance on VoxCeleb (21 false accepts). The 35 locally recorded unauthorized clips had 7 false accepts (20%), all in group T (7/7). The small number of local recordings limits how well these rates generalize to new recordings.
+- **The validation-to-test gap raises a generalization concern.** Near-zero validation errors gave an optimistic picture of performance at the chosen threshold. With so few source recordings of allowed speakers and so few local negatives, this evaluation cannot tell how much of the gap comes from model overfitting or differences between the recordings in the two splits.
 
 ## Reproduce
 
