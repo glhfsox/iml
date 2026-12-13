@@ -34,3 +34,6 @@ app/models/configs/
 
 
 tg/
+# local data-migration builder and its test (not shared)
+src/data_migration/
+tests/test_training_main.py
