@@ -90,7 +90,7 @@ from iml.runs import (  # noqa: E402
     save_json,
 )
 from iml.tracking import Tracker  # noqa: E402
-from iml.train import fit, get_device  # noqa: E402
+from iml.train import evaluate_saved_test, fit, get_device  # noqa: E402
 
 __all__ = [
     # entry points
@@ -110,6 +110,7 @@ __all__ = [
     # training many configs (notebooks and iml-sweep)
     "run_configs",
     "two_phase",
+    "evaluate_run_test",
     # iml-train / iml-sweep / iml-compare helpers
     "train_parse_args",
     "expand_grid",
@@ -226,10 +227,13 @@ def run_configs(
     track: bool = True,
     runs_root: str | Path = RUNS_ROOT,
     device=None,
+    *,
+    defer_test: bool = False,
 ) -> list[RunRecord]:
     """Train every config in order and return their RunRecords. A finished run trained on the
     same dataset is loaded instead of retrained (a different dataset raises). ``track=False``
-    keeps ``fit`` from logging to MLflow.
+    keeps ``fit`` from logging to MLflow. Use ``defer_test=True`` to keep test inference
+    out of training and call ``evaluate_run_test`` after selecting a checkpoint.
     """
     fp = data_fingerprint(data_dir)
     device = device or get_device()
@@ -239,15 +243,27 @@ def run_configs(
         check_run_data(out, fp, overwrite)
         if (out / "metrics.json").exists() and not overwrite:
             print(f"[{i}/{len(configs)}] cached: {out.name}")
-            records.append(load_run(out))
+            record = load_run(out)
+            if not defer_test and "test" not in record.metrics:
+                record = evaluate_run_test(record, data_dir, device=device)
+            records.append(record)
             continue
         print(f"[{i}/{len(configs)}] {out.name}")
         tracker = None if track else Tracker(enabled=False)
         loaders = load_splits(cfg, data_dir=data_dir)
+        if defer_test:
+            loaders.pop("test")
         rec = fit(cfg, loaders, root=runs_root, device=device, tracker=tracker, overwrite=overwrite)
         record_run_data(out, fp)
         records.append(rec)
     return records
+
+
+def evaluate_run_test(run: RunRecord, data_dir: str | Path | None = None, device=None) -> RunRecord:
+    """Evaluate a finished run once on its original test split."""
+    check_run_data(run.path, data_fingerprint(data_dir), overwrite=False)
+    test_loader = load_splits(run.cfg, data_dir)["test"]
+    return evaluate_saved_test(load_run(run.path), test_loader, device=device)
 
 
 def two_phase(
