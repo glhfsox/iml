@@ -10,6 +10,7 @@
 {"id":"mlflow","kind":"external","area":"iml","purpose":"MLflow server on the training box (sqlite backend, reached through an ssh tunnel) for searching and comparing runs"}
 {"id":"app","kind":"module","area":"app","files":["app/main.py","app/models/__init__.py","app/models/utils.py"],"in":["best.pt","wav or waveform"],"out":["Verdict (class, confidence, MC std)"],"purpose":"Production entry point: resolve a frozen model folder or run, build its pipeline, classify a recording","symbols":["def load_model","class Recognizer"]}
 {"id":"model_folders","kind":"module","area":"app","files":["app/models/speaker_verification/","app/models/speaker_verification/contracts.py","app/models/README.md"],"in":["ExperimentConfig","nn.Module"],"out":["Pipeline","Verdict"],"purpose":"One folder per architecture: pipeline/operators.py (transform -> infer -> decode), transform.py, frozen config.json/best.pt/model.onnx","symbols":["class Verdict"]}
+{"id":"demo","kind":"module","area":"app","files":["app/demo.py","app/models/speaker_verification/resnet34_triplet/"],"in":["model.pt (weights, speaker centroids, val threshold)","microphone recording or audio file"],"out":["allowed / not allowed, score per enrolled speaker"],"purpose":"Streamlit demo of the triplet-loss ResNet-34 speaker embedder (make demo): recording -> 3 s speech windows -> log-mel -> 256-d embedding -> mean cosine to the centroids of the enrolled speakers against the val threshold; speakers can be enrolled for the session; builds model.pt from the training run on first use","symbols":["class Embedder","def load_bundle","def build_bundle","def verify","def main"]}
 {"id":"notebooks","kind":"module","area":"notebooks","files":["notebooks/_template/","notebooks/glhfsox/"],"in":["ExperimentConfig list"],"out":["run folders","comparison table and plots"],"purpose":"Per-member notebooks: comparisons/<topic>/experiments.ipynb runs fit() for several configs and compares them; main.py calls the app"}
 {"id":"tests","kind":"ci","area":"tests","files":["tests/"],"purpose":"pytest: config round-trip, metrics on hand-computed cases, forward/backward of all five models, data shapes, end-to-end smoke training with MLflow"}
 {"from":"config","to":"models","data":"ExperimentConfig"}
@@ -29,3 +30,5 @@
 {"from":"model_folders","to":"app","data":"build_pipeline"}
 {"from":"audio_data","to":"app","data":"load_wav, LogMelSpectrogram"}
 {"from":"notebooks","to":"app","data":"main.py demo call"}
+{"from":"run_folder","to":"demo","data":"best.pt + metrics.json -> model.pt (build_bundle)"}
+{"from":"audio_data","to":"demo","data":"load_pcm, speech_frames, clip_starts, normalize"}

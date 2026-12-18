@@ -76,6 +76,7 @@ make sync SERVER=<host>            # push code (no data, runs, venv); make pull-
 make init-models                   # ImageNet-initialised model.onnx per architecture (the app works without training)
 make freeze RUN=runs/<member>/<arch>/<run>   # ship a trained run as app/models/speaker_verification/<model>/model.onnx
 uv run python -m app.main --model resnet18 --wav recording.wav
+make demo                          # Streamlit demo of the triplet-loss ResNet-34: microphone or file -> allowed / not allowed (app/demo.py)
 ```
 
 Weights (`*.pt`, `*.onnx`) are not in git. Model targets live in `app/models/Makefile`. To build your own

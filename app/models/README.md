@@ -23,6 +23,9 @@ speaker_verification/
     transform.py            16 kHz wave -> [T, 80] WeSpeaker fbank segments (PreprocCfg from the bank meta)
     embedder.py             WeSpeakerEmbedder (onnxruntime) + ensure_checkpoint (downloads if missing)
     voxceleb_resnet34_LM.onnx  upstream graph, name kept: banks record it in meta["checkpoint"] (gitignored)
+  resnet34_triplet/          ResNet-34 speaker embedder trained from scratch with a triplet loss (app/demo.py)
+    model.pt                weights + centroids of the allowed speakers + val threshold + val/test metrics;
+                            built on first use by app.demo.load_bundle from the training run (gitignored)
 utils.py                    shared operators + load_onnx() (production) / load_weights() (dev, best.pt)
 ```
 
@@ -58,6 +61,11 @@ The pretrained `wespeaker_resnet34` is scored against an embedding bank (`.npz` 
 ```bash
 uv run python -m app.main --model wespeaker_resnet34 --bank notebooks/glhfsox/bankv3.npz --wav rec.wav
 ```
+
+`resnet34_triplet` is the model of the Streamlit demo (`make demo`, `app/demo.py`). The demo does not go
+through `app.main`: the embedder, its log-mel features and the centroid decision are in `app/demo.py`,
+and everything it loads is the one file `resnet34_triplet/model.pt`. Copy that file to run the demo on a
+machine without `runs/` and `data/`.
 
 Shared code lives in `utils.py`; a model folder only composes it (and adds its own operators
 when it needs something the others do not, e.g. the bank scoring of `wespeaker_resnet34`).
