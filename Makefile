@@ -2,7 +2,7 @@
 SERVER ?= server
 REMOTE_DIR ?= ~/iml
 
-.PHONY: install test lint smoke sync pull-runs mlflow-ui mlflow-up mlflow-down mlflow-status
+.PHONY: install test lint smoke demo sync pull-runs mlflow-ui mlflow-up mlflow-down mlflow-status
 
 install:            ## create .venv with all deps (HIP/ROCm torch on the linux server, PyPI torch on macOS)
 	uv sync --group dev --group data
@@ -18,6 +18,11 @@ smoke:              ## DATA=<dataset>: two short runs on a contract dataset, the
 	uv run iml-train --config app/models/configs/resnet18.json --data $(DATA) --set epochs=3 --set pretrained=false --member smoke --topic data
 	uv run iml-train --config app/models/configs/convnext_tiny.json --data $(DATA) --set epochs=3 --set pretrained=false --member smoke --topic data
 	uv run iml-compare runs/smoke/data
+
+DEMO_HOST ?= localhost
+DEMO_PORT ?= 8501
+demo:               ## Streamlit demo of the triplet ResNet-34 (app/demo.py) on localhost:8501: open it through a forwarded port or the workspace proxy (the browser microphone needs localhost or https)
+	uv run --group demo streamlit run app/demo.py --server.address $(DEMO_HOST) --server.port $(DEMO_PORT) --server.headless true --browser.gatherUsageStats false
 
 sync:               ## push code + configs to the server (no data, no runs, no venv)
 	rsync -az --delete --exclude .venv --exclude runs --exclude data --exclude mlruns.db --exclude .git ./ $(SERVER):$(REMOTE_DIR)/

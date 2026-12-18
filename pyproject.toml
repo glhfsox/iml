@@ -68,6 +68,10 @@ tg = [  # tg/: whisper-base transcription endpoint + Telegram bot (tg/README.md)
     "telethon>=1.45,<2",  # tg/userbot.py: your own account (MTProto)
     "qrcode>=8",  # tg/login.py --qr: the login QR in the terminal
 ]
+demo = [  # app/demo.py: Streamlit demo of the triplet-loss ResNet-34 (make demo)
+    { include-group = "data" },  # av: iml.preprocess.load_pcm decodes browser / uploaded audio
+    "streamlit>=1.68",  # the version the demo was written and run with
+]
 dev = [
     "pytest>=8.3",
     "ruff>=0.6",
